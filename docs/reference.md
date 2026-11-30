@@ -319,8 +319,11 @@ from a plain `look` in three ways:
   action log (each with `seq`, `ok`, `what` and `who`), and the `host` and
   `session` the picture is of. It also has `agents`, everyone seen on the
   session in the last hour as on the `board` (each with `agent`, `ago` in
-  seconds, `task`, `waiting`, `did`, `title` and `viewer`), and `busy`, what
-  the agent whose turn it is is doing, or null.
+  seconds, `task`, `waiting`, `did`, `title`, `viewer`, and `last`, its
+  latest action among the last 300 in the log, with `what`, `ok` and `ago`,
+  or null). While someone acts, `turn` says who, with `agent`, `what` (the
+  command) and `for` (seconds so far), and `busy` says the same in words;
+  otherwise both are null.
 - It records that a viewer of that session is open. For ten seconds after,
   commands in the Herdr app do not open a pane for that session.
 - It does not open the preview pane.

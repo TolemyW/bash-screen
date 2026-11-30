@@ -224,12 +224,24 @@ class Turn:
         self.fd = fd
 
     @staticmethod
-    def holder(fd):
+    def held(fd):
+        """The holder as it wrote itself into the lock file: `agent`, `what`
+        it runs, and `for` how many seconds. None values where unreadable."""
         try:
             held = json.loads(os.pread(fd, 4096, 0) or b"{}")
-            return f'{held["agent"]} has been running `{held["what"]}` for {time.time() - held["since"]:.0f} s'
-        except (OSError, ValueError, KeyError):
+            return {"agent": held["agent"], "what": held["what"], "for": round(time.time() - held["since"])}
+        except (OSError, ValueError, KeyError, TypeError):
+            return {"agent": None, "what": None, "for": None}
+
+    @staticmethod
+    def describe(held):
+        if held["agent"] is None:
             return "another request is running"
+        return f'{held["agent"]} has been running `{held["what"]}` for {held["for"]} s'
+
+    @staticmethod
+    def holder(fd):
+        return Turn.describe(Turn.held(fd))
 
     def give_up(self):
         if self.fd is not None:
@@ -1019,8 +1031,9 @@ def note_viewer():
     update_agents(lambda entries: entries.setdefault(name, {}).update(at=time.time(), viewer=True))
 
 
-def turn_holder():
-    """Who holds the turn on the current session right now, or None."""
+def turn_held():
+    """Who holds the turn on the current session right now, as Turn.held
+    gives it, or None."""
     try:
         fd = os.open(lock_path("turn"), os.O_RDWR | os.O_CREAT, 0o600)
     except OSError:
@@ -1030,20 +1043,29 @@ def turn_holder():
         fcntl.flock(fd, fcntl.LOCK_UN)
         return None
     except BlockingIOError:
-        return Turn.holder(fd)
+        return Turn.held(fd)
     finally:
         os.close(fd)
 
 
-def session_agents():
+def session_agents(events=None):
     """Everyone seen on the current session within FORGET_SECONDS, newest
-    first, as `agents`, and who holds the turn now, as `busy`."""
+    first, as `agents`, each with its latest action among the recent events
+    as `last`; who holds the turn now, as `turn`, and the same in words, as
+    `busy`."""
     entries = read_json(AGENTS, {}) or {}
-    rows = [{"agent": name, "ago": round(time.time() - entry.get("at", 0)),
+    now = time.time()
+    latest = {}
+    for event in read_events(300) if events is None else events:
+        if event.get("who"):
+            latest[event["who"]] = {"what": event.get("what"), "ok": event.get("ok", True),
+                                    "ago": round(now - event.get("t", now))}
+    rows = [{"agent": name, "ago": round(now - entry.get("at", 0)), "last": latest.get(name),
              **{k: entry.get(k) for k in ("did", "title", "app", "window", "waiting", "task", "viewer")}}
             for name, entry in entries.items()]
     rows.sort(key=lambda row: row["ago"])
-    return {"agents": rows, "busy": turn_holder()}
+    held = turn_held()
+    return {"agents": rows, "turn": held, "busy": Turn.describe(held) if held else None}
 
 
 def board():
@@ -1661,8 +1683,10 @@ def cmd_look(env, req):
         "screen": [width, height], "origin": origin, "scale": scale, "size": [image.width, image.height],
     }
     if req.get("events"):  # asked for by a pane that shows the screen to a person
-        reply["events"] = read_events(int(req["events"]))
-        reply.update(session_agents())
+        limit = int(req["events"])
+        recent = read_events(max(limit, 300))  # also for each agent's latest action
+        reply["events"] = recent[-limit:]
+        reply.update(session_agents(recent))
     return reply
 
 

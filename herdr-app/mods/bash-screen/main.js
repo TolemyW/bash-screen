@@ -31,6 +31,11 @@ const LOG_SIDE = 200; // narrowest column worth having beside the picture
 const AGENTS_RECENT_S = 600;
 const AGENTS_MOST = 6;
 const WHO_WIDTH = 96;
+// A failed look is reported at the top of the log for this long, and the header
+// says `not connected` only from this many failures in a row: one slow round
+// trip now and then is not worth alarming anyone.
+const FAILED_SHOWN_MS = 60000;
+const FAILURES_DOWN = 2;
 
 // Takes a screenshot and publishes it only when it differs from the last one.
 // Arguments: work file, last-published copy, file to publish to, shrink factor, "first" when nothing is shown yet
@@ -69,10 +74,12 @@ export default class Screen extends View {
     this.showing = null; // { host, session } the CLI says the picture is of
     this.events = []; // recent actions on that screen, oldest first: { seq, ok, what, who }
     this.agents = []; // who uses that screen, newest first: { agent, ago, task, waiting, did, viewer }
-    this.holder = null; // what the agent whose turn it is is doing, while one is acting
+    this.turn = null; // while one is acting: { agent, what, for } of the agent whose turn it is
     this.front = null; // "a" or "b": the picture on top; the other one receives the next change
     this.busy = false;
-    this.error = null;
+    this.error = null; // why the last look failed, while it does
+    this.failures = 0; // looks failed in a row
+    this.failed = null; // { text, at } of the last failed look, kept after the next one succeeds
     this.note = ""; // what the last action did
     this.queue = []; // actions waiting to be sent, in order
     this.sending = false;
@@ -143,6 +150,17 @@ export default class Screen extends View {
     return exec("env", [`BASH_SCREEN_FOLLOW=${key}`, "bash-screen", ...words], options);
   }
 
+  // The right end of the header: the remote size, or why there is none.
+  status() {
+    if (this.failures >= FAILURES_DOWN || (this.error && !this.screen)) return "not connected";
+    return this.screen ? `${this.screen[0]}×${this.screen[1]}` : "connecting …";
+  }
+
+  // A key that changes when the line about a failed look appears, is replaced or goes; "" without one.
+  failedShown() {
+    return this.failed && this.front && Date.now() - this.failed.at < FAILED_SHOWN_MS ? String(this.failed.at) : "";
+  }
+
   label() {
     const p = props() ?? {};
     const s = this.showing ?? {};
@@ -157,7 +175,7 @@ export default class Screen extends View {
       const home = appHome();
       const back = this.front === "a" ? "b" : "a";
       let error = null, changed = false, screen = this.screen, events = this.events, showing = this.showing;
-      let agents = this.agents, holder = this.holder;
+      let agents = this.agents, turn = this.turn;
       try {
         const r = await exec("sh", ["-c", LOOK, "bash-screen-look",
           `${home}/${WORK}/${this.id}-next.png`, `${home}/${WORK}/${this.id}-last.png`,
@@ -169,8 +187,10 @@ export default class Screen extends View {
           screen = reply.screen;
           events = reply.events ?? [];
           // Older helpers send no agents; the pane then shows the actions only.
-          agents = (reply.agents ?? []).filter((a) => !a.viewer && a.ago < AGENTS_RECENT_S);
-          holder = reply.busy ?? null;
+          // Older helpers say who acts in words only.
+          turn = reply.turn ?? (reply.busy ? { agent: null, what: reply.busy, for: null } : null);
+          agents = (reply.agents ?? [])
+            .filter((a) => !a.viewer && (a.ago < AGENTS_RECENT_S || a.agent === turn?.agent));
           if (reply.host) showing = { host: reply.host, session: reply.session };
           changed = lines[lines.length - 1] === "changed";
         } else {
@@ -179,15 +199,19 @@ export default class Screen extends View {
       } catch (e) {
         error = String(e?.message ?? e);
       }
-      const redraw = error !== this.error || String(screen) !== String(this.screen)
+      const seen = [this.status(), this.failedShown()];
+      if (error) this.failed = { text: error.split("\n")[0], at: Date.now() };
+      let redraw = error !== this.error || String(screen) !== String(this.screen)
         || stamp(events) !== stamp(this.events) || JSON.stringify(showing) !== JSON.stringify(this.showing)
-        || JSON.stringify([agents, holder]) !== JSON.stringify([this.agents, this.holder]);
+        || JSON.stringify([agents, turn]) !== JSON.stringify([this.agents, this.turn]);
       this.error = error;
+      this.failures = error ? this.failures + 1 : 0;
       this.screen = screen;
       this.events = events;
       this.showing = showing;
       this.agents = agents;
-      this.holder = holder;
+      this.turn = turn;
+      redraw ||= seen[0] !== this.status() || seen[1] !== this.failedShown();
       if (redraw) cx.notify();
       if (!changed) {
         this.busy = false;
@@ -445,15 +469,28 @@ export default class Screen extends View {
   log(log, t) {
     const line = () => h_flex().h(LOG_LINE).flex_none().gap(8).items_center();
     const people = [];
-    if (this.holder) {
-      people.push(line().child(div().flex_1().truncate().text_color(t.accent).child(`now: ${this.holder}`)));
+    if (this.failedShown()) {
+      const at = new Date(this.failed.at).toLocaleTimeString([], { hour12: false });
+      people.push(line().child(div().flex_1().truncate().text_color(t.blocked)
+        .child(`look failed at ${at}: ${this.failed.text}`)));
     }
-    for (const a of this.agents.slice(0, AGENTS_MOST)) {
-      const doing = a.waiting ? `waiting for ${a.waiting}` : a.task || a.did || "";
+    // The person's input runs under the name of the viewer that sends it.
+    const turn = this.turn;
+    const acting = turn && (turn.what === "input" ? "person" : turn.agent);
+    const rows = this.agents.slice(0, AGENTS_MOST);
+    if (acting && !rows.some((a) => a.agent === acting)) rows.unshift({ agent: acting, ago: 0 });
+    if (turn && !acting) {
+      people.push(line().child(div().flex_1().truncate().text_color(t.accent).child(`now: ${turn.what}`)));
+    }
+    for (const a of rows) {
+      const last = a.last ? shownWhat(a.agent, a.last.what) : "";
+      const now = a.agent === acting;
+      const doing = now ? [`${turn.what} ${turn.for}s`, last].filter(Boolean).join(" · ")
+        : a.waiting ? `waiting for ${a.waiting}` : a.task || last || a.did || "";
       people.push(line()
         .child(div().w(WHO_WIDTH).flex_none().truncate().text_color(t.foreground).child(who(a.agent)))
-        .child(div().flex_1().truncate().text_color(t.muted).child(doing))
-        .child(div().flex_none().text_color(t.dim).child(ago(a.ago))));
+        .child(div().flex_1().truncate().text_color(now ? t.accent : t.muted).child(doing))
+        .child(div().flex_none().text_color(now ? t.accent : t.dim).child(now ? "now" : ago(a.ago))));
     }
     const room = Math.max(0, log.lines - people.length - (people.length ? 1 : 0));
     const recent = room ? this.events.slice(-room) : [];
@@ -466,7 +503,7 @@ export default class Screen extends View {
         .when(this.agents.length > 0 || recent.some((r) => r.who), (el) => el
           .child(div().w(WHO_WIDTH).flex_none().truncate().text_color(t.dim).child(e.who ? who(e.who) : "")))
         .child(div().flex_1().truncate().text_color(e.ok === false ? t.blocked : t.muted)
-          .child(e.who === "person" ? e.what.replace(/^you: /, "") : e.what))));
+          .child(shownWhat(e.who, e.what)))));
   }
 
   button(id, text, t, action) {
@@ -489,7 +526,8 @@ export default class Screen extends View {
   render(_cx) {
     const t = theme();
     const shown = this.shown();
-    const status = this.error ? "not connected" : this.screen ? `${this.screen[0]}×${this.screen[1]}` : "connecting …";
+    const status = this.status();
+    const down = status === "not connected";
 
     // Taking over changes the header in place, in colour and content, so that
     // the picture under it stays where it is.
@@ -504,7 +542,7 @@ export default class Screen extends View {
         .child(over ? "Taken over" : "bash-screen"))
       .child(div().truncate().child(where))
       .child(div().flex_1().truncate().text_color(over ? t.muted : t.dim).child(this.note))
-      .child(div().text_color(this.error ? t.blocked : over ? t.muted : t.dim).child(status))
+      .child(div().text_color(down ? t.blocked : over ? t.muted : t.dim).child(status))
       .child(this.button("scale", this.scale === "1" ? "1:1" : "1:2", t, (cx) => this.toggleScale(cx)))
       .when(!over, (el) => el
         .child(this.button("takeover", "Take over", t, (cx) => this.takeOver(cx))))
@@ -531,7 +569,7 @@ export default class Screen extends View {
         .child(this.error ?? "Waiting for the first picture …");
     }
 
-    const log = this.front && shown && (this.events.length || this.agents.length || this.holder) ? shown.log : null;
+    const log = this.front && shown && (this.events.length || this.agents.length || this.turn || this.failedShown()) ? shown.log : null;
     return v_flex().id("root").size_full().bg(t.background)
       .track_focus(this.handle)
       .on_key_down((event, cx) => this.key(event, cx))
@@ -565,6 +603,11 @@ function describe(action) {
 // The person at this pane is "person" on the host.
 function who(name) {
   return name === "person" ? "you" : name;
+}
+
+// The person's actions are logged as "you: …"; the name column already says so.
+function shownWhat(name, what) {
+  return name === "person" ? String(what ?? "").replace(/^you: /, "") : String(what ?? "");
 }
 
 function ago(seconds) {
