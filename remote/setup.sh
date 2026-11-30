@@ -140,6 +140,9 @@ step "Installing agent-desktop $AD_VERSION into $BASE/ad"
 AD="$BASE/ad/node_modules/.bin/agent-desktop"
 have="$("$AD" version 2>/dev/null | sed -n 's/.*"version":"\([0-9.]*\)"}}.*/\1/p')"
 if [ "$have" = "$AD_VERSION" ]; then
+  # Installs made under a umask of 002 left this directory group-writable,
+  # which stops pasting; take that away.
+  chmod go-w "$BASE/ad/node_modules/agent-desktop/bin" 2>/dev/null || true
   say "  ok       agent-desktop $have"
 else
   # The package carries a ready-made program for each system; take ours out
@@ -148,6 +151,9 @@ else
   if AD_URL="$AD_URL" AD_SHA256="$AD_SHA256" python3 - "$BASE/ad" <<'PYTHON' && "$AD" version >/dev/null 2>&1
 import hashlib, io, os, platform, sys, tarfile, urllib.request
 
+# agent-desktop refuses a clipboard helper in a directory others can write
+# to, which a umask of 002 (common on Ubuntu) would give.
+os.umask(0o022)
 dest = os.path.join(sys.argv[1], "node_modules", "agent-desktop", "bin")
 arch = {"x86_64": "x64", "aarch64": "arm64"}.get(platform.machine())
 if arch is None:
