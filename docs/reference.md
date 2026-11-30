@@ -317,7 +317,10 @@ from a plain `look` in three ways:
 
 - With `--json`, the reply also has `events`, the last 60 entries of the
   action log (each with `seq`, `ok`, `what` and `who`), and the `host` and
-  `session` the picture is of.
+  `session` the picture is of. It also has `agents`, everyone seen on the
+  session in the last hour as on the `board` (each with `agent`, `ago` in
+  seconds, `task`, `waiting`, `did`, `title` and `viewer`), and `busy`, what
+  the agent whose turn it is is doing, or null.
 - It records that a viewer of that session is open. For ten seconds after,
   commands in the Herdr app do not open a pane for that session.
 - It does not open the preview pane.

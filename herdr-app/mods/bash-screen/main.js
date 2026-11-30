@@ -27,6 +27,10 @@ const LOG_LINE = 18;
 const LOG_PAD = 4; // above the first line when under the picture
 const LOG_MOST = 60; // the CLI sends this many, enough to fill a tall pane
 const LOG_SIDE = 200; // narrowest column worth having beside the picture
+// Above the actions: the agents seen on the session lately, and what each is doing.
+const AGENTS_RECENT_S = 600;
+const AGENTS_MOST = 6;
+const WHO_WIDTH = 96;
 
 // Takes a screenshot and publishes it only when it differs from the last one.
 // Arguments: work file, last-published copy, file to publish to, shrink factor, "first" when nothing is shown yet
@@ -63,7 +67,9 @@ export default class Screen extends View {
     this.size = null; // of this pane, logical pixels
     this.screen = null; // of the remote display, [width, height]
     this.showing = null; // { host, session } the CLI says the picture is of
-    this.events = []; // recent actions on that screen, oldest first: { seq, ok, what }
+    this.events = []; // recent actions on that screen, oldest first: { seq, ok, what, who }
+    this.agents = []; // who uses that screen, newest first: { agent, ago, task, waiting, did, viewer }
+    this.holder = null; // what the agent whose turn it is is doing, while one is acting
     this.front = null; // "a" or "b": the picture on top; the other one receives the next change
     this.busy = false;
     this.error = null;
@@ -151,6 +157,7 @@ export default class Screen extends View {
       const home = appHome();
       const back = this.front === "a" ? "b" : "a";
       let error = null, changed = false, screen = this.screen, events = this.events, showing = this.showing;
+      let agents = this.agents, holder = this.holder;
       try {
         const r = await exec("sh", ["-c", LOOK, "bash-screen-look",
           `${home}/${WORK}/${this.id}-next.png`, `${home}/${WORK}/${this.id}-last.png`,
@@ -161,6 +168,9 @@ export default class Screen extends View {
         if (r.code === 0 && reply?.ok) {
           screen = reply.screen;
           events = reply.events ?? [];
+          // Older helpers send no agents; the pane then shows the actions only.
+          agents = (reply.agents ?? []).filter((a) => !a.viewer && a.ago < AGENTS_RECENT_S);
+          holder = reply.busy ?? null;
           if (reply.host) showing = { host: reply.host, session: reply.session };
           changed = lines[lines.length - 1] === "changed";
         } else {
@@ -170,11 +180,14 @@ export default class Screen extends View {
         error = String(e?.message ?? e);
       }
       const redraw = error !== this.error || String(screen) !== String(this.screen)
-        || stamp(events) !== stamp(this.events) || JSON.stringify(showing) !== JSON.stringify(this.showing);
+        || stamp(events) !== stamp(this.events) || JSON.stringify(showing) !== JSON.stringify(this.showing)
+        || JSON.stringify([agents, holder]) !== JSON.stringify([this.agents, this.holder]);
       this.error = error;
       this.screen = screen;
       this.events = events;
       this.showing = showing;
+      this.agents = agents;
+      this.holder = holder;
       if (redraw) cx.notify();
       if (!changed) {
         this.busy = false;
@@ -428,14 +441,32 @@ export default class Screen extends View {
     return { width, height, log: log && log.lines > 0 ? log : null };
   }
 
-  // The last actions on the screen, oldest first.
+  // Who uses the screen, then the last actions on it, oldest first, each with who did it.
   log(log, t) {
-    const recent = this.events.slice(-log.lines);
+    const line = () => h_flex().h(LOG_LINE).flex_none().gap(8).items_center();
+    const people = [];
+    if (this.holder) {
+      people.push(line().child(div().flex_1().truncate().text_color(t.accent).child(`now: ${this.holder}`)));
+    }
+    for (const a of this.agents.slice(0, AGENTS_MOST)) {
+      const doing = a.waiting ? `waiting for ${a.waiting}` : a.task || a.did || "";
+      people.push(line()
+        .child(div().w(WHO_WIDTH).flex_none().truncate().text_color(t.foreground).child(who(a.agent)))
+        .child(div().flex_1().truncate().text_color(t.muted).child(doing))
+        .child(div().flex_none().text_color(t.dim).child(ago(a.ago))));
+    }
+    const room = Math.max(0, log.lines - people.length - (people.length ? 1 : 0));
+    const recent = room ? this.events.slice(-room) : [];
     return v_flex().w(log.width).flex_none().px(8).text_size(12)
       .when(log.where === "below", (el) => el.pt(LOG_PAD))
-      .children(recent.map((e) => h_flex().h(LOG_LINE).flex_none().gap(8).items_center()
+      .children(people)
+      .when(people.length > 0 && recent.length > 0, (el) => el.child(div().h(LOG_LINE / 2).flex_none()))
+      .children(recent.map((e) => line()
         .child(div().w(36).flex_none().text_color(t.dim).child(String(e.seq)))
-        .child(div().flex_1().truncate().text_color(e.ok === false ? t.blocked : t.muted).child(e.what))));
+        .when(this.agents.length > 0 || recent.some((r) => r.who), (el) => el
+          .child(div().w(WHO_WIDTH).flex_none().truncate().text_color(t.dim).child(e.who ? who(e.who) : "")))
+        .child(div().flex_1().truncate().text_color(e.ok === false ? t.blocked : t.muted)
+          .child(e.who === "person" ? e.what.replace(/^you: /, "") : e.what))));
   }
 
   button(id, text, t, action) {
@@ -464,7 +495,9 @@ export default class Screen extends View {
     // the picture under it stays where it is.
     const over = this.control;
     const tunnel = this.tunnel;
-    const where = tunnel ? `${this.label()} · VNC on localhost:${tunnel.port}, no password` : this.label();
+    const users = this.agents.filter((a) => a.agent !== "person").length;
+    const label = users ? `${this.label()} · ${users} agent${users === 1 ? "" : "s"}` : this.label();
+    const where = tunnel ? `${label} · VNC on localhost:${tunnel.port}, no password` : label;
     const header = h_flex().h(HEADER).flex_none().px(8).gap(6).items_center().text_size(12)
       .bg(over ? t.selected : t.chrome).text_color(over ? t.foreground : t.muted)
       .child(div().text_color(t.foreground).when(over, (el) => el.font_semibold())
@@ -498,7 +531,7 @@ export default class Screen extends View {
         .child(this.error ?? "Waiting for the first picture …");
     }
 
-    const log = this.front && shown && this.events.length ? shown.log : null;
+    const log = this.front && shown && (this.events.length || this.agents.length || this.holder) ? shown.log : null;
     return v_flex().id("root").size_full().bg(t.background)
       .track_focus(this.handle)
       .on_key_down((event, cx) => this.key(event, cx))
@@ -527,6 +560,17 @@ function describe(action) {
   if (action.kind === "text") return `type ${action.text.length} chars`;
   if (action.kind === "key") return `key ${action.key}`;
   return `scroll ${action.dy}`;
+}
+
+// The person at this pane is "person" on the host.
+function who(name) {
+  return name === "person" ? "you" : name;
+}
+
+function ago(seconds) {
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  return `${Math.floor(seconds / 3600)}h`;
 }
 
 // Changes exactly when the list of actions does: sequence numbers only grow.

@@ -1662,6 +1662,7 @@ def cmd_look(env, req):
     }
     if req.get("events"):  # asked for by a pane that shows the screen to a person
         reply["events"] = read_events(int(req["events"]))
+        reply.update(session_agents())
     return reply
 
 

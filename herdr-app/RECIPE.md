@@ -8,13 +8,17 @@ A pane that shows the screen of a remote Linux machine, the one a coding agent i
 
 - **Header**, 26 px high, `chrome` background, 12 px text, left to right:
   - `bash-screen` in `foreground`.
-  - The host and session as the CLI reports them (`my-host · main`), in `muted`; before the first picture, what the block's props name, or `default host · main`.
+  - The host and session as the CLI reports them (`my-host · main`), in `muted`; before the first picture, what the block's props name, or `default host · main`. Followed by `· 2 agents` while agents other than the person have used the session in the last ten minutes.
   - What the last action did (`click 640,400`, `type 5 chars`, `key ctrl+l`), in `dim`, taking the free space and truncated.
   - The remote screen's size (`1280×800`) in `dim`; `connecting …` before the first picture; `not connected` in `blocked` when the CLI fails.
   - Two text buttons, `muted`, `raised` background on hover: `1:2` / `1:1` and `Take over`.
 - **Header while taken over**: the same 26 px row, so the picture does not move. `selected` background, text in `foreground`; `Taken over` in semibold in place of `bash-screen`, the host and session followed by `· VNC on localhost:<port>, no password` while a tunnel is open, the last action, the size, `1:2` / `1:1`, then `VNC` (or `Open viewer` while a tunnel is open) and `Hand back` in place of `Take over`.
 - **Picture**, under the header: the remote screen, as large as fits with its proportions kept, centred horizontally and aligned to the top. Before the first picture: `Waiting for the first picture …` in `dim`; on failure, the CLI's error text in `blocked`.
-- **Log**: the most recent actions on that screen, the agent's and the person's, oldest first, 12 px text in rows of 18 px. Each row is the action's number in `dim`, 36 px wide, then what it did in `muted`, truncated; a failed action is in `blocked`. The picture is sized first and the log takes what is left: under the picture and as wide as it when at least one row fits there, as many rows as fit; otherwise in a column to the right of the picture, which then sits at the left edge, when at least 200 px are free there, with as many rows as its height holds; otherwise not at all. At most 60 rows, the number the CLI sends.
+- **Log**: who uses the screen, then the most recent actions on it, the agents' and the person's, oldest first, 12 px text in rows of 18 px.
+  - While an agent is acting, a first row `now: <who is doing what>` in `accent`.
+  - One row for each agent seen on the session in the last ten minutes, newest first, at most six, viewers left out: its name (`you` for the person) in `foreground`, 96 px wide and truncated; then its task, or what it waits for, or what it did last, in `muted`, truncated; then how long ago it was seen (`12s`, `4m`) in `dim`. Half a row of space follows these rows.
+  - Each action row is the action's number in `dim`, 36 px wide, then who did it in `dim`, 96 px wide (left out when the helper names no one), then what it did in `muted`, truncated; a failed action is in `blocked`. The person's actions are named `you` and lose their `you:` prefix.
+  - The agent rows come out of the room the log has; the action rows get the rest. The picture is sized first and the log takes what is left: under the picture and as wide as it when at least one row fits there, as many rows as fit; otherwise in a column to the right of the picture, which then sits at the left edge, when at least 200 px are free there, with as many rows as its height holds; otherwise not at all. At most 60 rows, the number the CLI sends.
 
 ## How it behaves
 
@@ -62,12 +66,13 @@ A pane that shows the screen of a remote Linux machine, the one a coding agent i
 
 - `herdr-app check` passes for both mods.
 - With a session running, the pane shows the remote screen within a few seconds and the header shows its host, session and size.
-- An action by the agent (`bash-screen key ctrl+l` in a terminal) appears as a new row of the log within about two seconds; so does a press on the picture, marked `you:`.
+- An action by the agent (`bash-screen key ctrl+l` in a terminal) appears as a new row of the log within about two seconds, with the agent's name; so does a press on the picture, named `you`.
+- An agent that runs `bash-screen task checking the pane` appears among the agent rows with that task, and the header counts it.
 - A `bash-screen` command in a terminal of the app opens this pane beside it, a second command opens nothing, and after a command with `--session <other>` the pane shows that session.
 - Opening a new tab in the remote browser shows up in the pane within about three seconds, with no blank frame.
 - A press on a remote link opens it; the header says `click x,y`.
 - Typing `hello` and Enter with the pane focused types into the remote field.
 - With a static remote screen, `mods/bash-screen-frame/*.png` stop changing.
 - Closing the pane removes its four files.
-- Before `Take over`, a press on the picture changes nothing on the remote screen and adds no `you:` row to the log.
+- Before `Take over`, a press on the picture changes nothing on the remote screen and adds no row named `you` to the log.
 - `Take over` turns the header to its taken-over form and presses act; `VNC` shows a notification, a VNC client connects to the port; `Hand back` restores the header, presses stop acting, and the `ssh` process is gone.
