@@ -1,5 +1,6 @@
 //! bash-screen: operate GUI apps on a remote Linux host over SSH.
 
+mod caller;
 mod calls;
 mod config;
 mod herdr;
@@ -91,6 +92,18 @@ enum Cmd {
     Status,
     /// List the sessions on the host
     Sessions,
+    /// Show who works on the host's sessions: each caller's window, what it
+    /// did last and when, what it waits for, and its task
+    Board,
+    /// Tell others on the session what you are working on, in one line, until
+    /// you change it or run `task --done`
+    Task {
+        /// What you are doing, such as "filling the signup form"
+        text: Vec<String>,
+        /// Clear the task
+        #[arg(long, conflicts_with = "text")]
+        done: bool,
+    },
     /// List the elements of the current window
     Observe {
         /// Also list non-interactive named elements such as headings and text
@@ -276,6 +289,64 @@ fn print_observation(reply: &Value) {
                 })
                 .collect();
             println!("windows: {}", titles.join(" | "));
+        }
+    }
+}
+
+fn ago(seconds: u64) -> String {
+    match seconds {
+        0..=59 => format!("{seconds}s ago"),
+        60..=3599 => format!("{}m ago", seconds / 60),
+        _ => format!("{}h ago", seconds / 3600),
+    }
+}
+
+/// Who works where on the host, by session. `me` is this caller's name.
+fn print_board(reply: &Value, me: &str, host: &str) {
+    let rows = reply["board"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        println!("no one has used {host} in the last hour");
+        return;
+    }
+    let mut sessions: Vec<&str> = Vec::new();
+    for row in &rows {
+        let session = row["session"].as_str().unwrap_or("?");
+        if !sessions.contains(&session) {
+            sessions.push(session);
+        }
+    }
+    sessions.sort();
+    for session in sessions {
+        let here: Vec<&Value> = rows
+            .iter()
+            .filter(|row| row["session"].as_str() == Some(session))
+            .collect();
+        let running = here.iter().any(|row| row["running"] == json!(true));
+        println!("{session}{}", if running { "" } else { " (stopped)" });
+        if let Some(busy) = here.iter().find_map(|row| row["busy"].as_str()) {
+            println!("  now: {busy}");
+        }
+        for row in here {
+            let name = row["agent"].as_str().unwrap_or("?");
+            let seconds = row["ago"].as_u64().unwrap_or(0);
+            let you = if name == me { " (you)" } else { "" };
+            let state = if seconds > 120 {
+                "idle, last seen "
+            } else {
+                ""
+            };
+            let mut line = format!("  {name}{you}  {state}{}", ago(seconds));
+            if row["viewer"] == json!(true) {
+                line.push_str("  watching the screen");
+            } else if let Some(title) = row["title"].as_str() {
+                line.push_str(&format!("  in {}", json!(title)));
+            }
+            println!("{line}");
+            for (label, key) in [("task", "task"), ("waiting for", "waiting"), ("did", "did")] {
+                if let Some(value) = row[key].as_str() {
+                    println!("      {label}: {value}");
+                }
+            }
         }
     }
 }
@@ -673,6 +744,7 @@ fn skill(install: bool, dirs: &[PathBuf]) -> Result<()> {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let json_output = cli.json;
+    JSON_OUTPUT.store(json_output, std::sync::atomic::Ordering::Relaxed);
 
     if let Cmd::Skill { install, dir } = &cli.command {
         return skill(*install, dir);
@@ -754,6 +826,8 @@ fn run() -> Result<()> {
                 | Cmd::Input { .. }
                 | Cmd::Look { viewer: true, .. }
                 | Cmd::Sessions
+                | Cmd::Board
+                | Cmd::Task { .. }
                 | Cmd::Stats { .. }
         )
     {
@@ -858,6 +932,23 @@ fn run() -> Result<()> {
                         None => println!("{name}  stopped"),
                     }
                 }
+            });
+        }
+        Cmd::Board => {
+            let reply = remote.call(json!({"cmd": "board"}))?;
+            show(&reply, json_output, |reply| {
+                print_board(reply, caller::name(), &ssh_host)
+            });
+        }
+        Cmd::Task { text, done } => {
+            let text = if done { String::new() } else { text.join(" ") };
+            if text.is_empty() && !done {
+                bail!("say what you are working on, or give --done");
+            }
+            let reply = remote.call(json!({"cmd": "task", "text": text}))?;
+            show(&reply, json_output, |reply| match reply["task"].as_str() {
+                Some(task) => println!("task of {} on {host}: {task}", caller::name()),
+                None => println!("task of {} on {host} cleared", caller::name()),
             });
         }
         Cmd::Observe { all } => observation(remote.call(json!({"cmd": "observe", "all": all}))?),
@@ -1014,9 +1105,10 @@ steps, and text or look the last one",
                         " "
                     };
                     println!(
-                        "{mark} {} ({})",
+                        "{mark} {} ({})  {}",
                         window["title"].as_str().unwrap_or("?"),
-                        window["app"].as_str().unwrap_or("?")
+                        window["app"].as_str().unwrap_or("?"),
+                        window["id"].as_str().unwrap_or("")
                     );
                 }
             });
@@ -1077,10 +1169,26 @@ steps, and text or look the last one",
 fn main() {
     let result = run();
     calls::finish(result.is_ok());
+    // With --json the same lines are in the reply.
+    let json_output = JSON_OUTPUT.load(std::sync::atomic::Ordering::Relaxed);
+    let told = if json_output {
+        Vec::new()
+    } else {
+        caller::told()
+    };
     if let Err(error) = result {
         if !error.is::<Reported>() {
             eprintln!("bash-screen: {error:#}");
         }
+        for line in told {
+            eprintln!("{line}");
+        }
         std::process::exit(1);
     }
+    for line in told {
+        println!("{line}");
+    }
 }
+
+/// Whether the command asked for JSON, for what main() prints after it.
+static JSON_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

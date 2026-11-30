@@ -74,6 +74,8 @@ bash-screen text               # the text of the page
 bash-screen look               # screenshot saved locally as PNG
 bash-screen wait --text Saved  # until an element contains the text; also --gone, --title
 bash-screen stats              # where the time of the recent calls went
+bash-screen board              # who works on the host's sessions, and on what
+bash-screen task filling the signup form   # tell the others what you are doing
 bash-screen stop
 ```
 
@@ -208,6 +210,10 @@ bash-screen --session research stop
 
 - `BASH_SCREEN_HOST` and `BASH_SCREEN_SESSION` select the same things for a
   whole shell, which is the easy way to give each agent its own session.
+- Agents can also share one session. They take turns, an action by ref first
+  brings its window forward, and each reply says what the others did since.
+  `bash-screen board` shows who works where; see
+  [sharing a session](docs/reference.md#sharing-a-session).
 - The host `local` is this machine, reached without SSH.
 - Stopping a session keeps its browser profile; `stop --forget` deletes it.
 

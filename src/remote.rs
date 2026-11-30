@@ -107,6 +107,7 @@ impl Remote {
         }
         request["geometry"] = Value::String(self.target.geometry.clone());
         request["session"] = Value::String(self.target.session.clone());
+        request["agent"] = Value::String(crate::caller::name().to_string());
         let command = format!("python3 {}/bs_remote.py", self.target.remote_dir);
         let payload = serde_json::to_vec(&request)?;
         let (_, stdout, stderr) = self.run(&command, &payload)?;
@@ -121,6 +122,7 @@ impl Remote {
                 }
             )
         })?;
+        crate::caller::heard(&response);
         if response["ok"].as_bool() != Some(true) {
             return Err(HelperError(response).into());
         }

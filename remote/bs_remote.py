@@ -16,9 +16,14 @@ what agent-desktop alone does not give:
   * refs are short ("e12") and stay with their element from one observation
     to the next, for as long as the element is in the window;
   * every action is followed by a short settle wait and a fresh observation,
-    reported as what changed when little did.
+    reported as what changed when little did;
+  * several callers can share a session: requests that act take turns, an
+    action by ref first brings the element's window forward and checks that
+    its page is still the one in front, and each caller is told what the
+    others did since its last request.
 """
 import base64
+import fcntl
 import hashlib
 import io
 import json
@@ -36,7 +41,33 @@ DEFAULT_SESSION = "main"
 SETTLE_SECONDS = 0.4
 
 # Set by use_session() for the session a request names.
-SESSION = SDIR = RUN = ENVFILE = EVENTS = REFS = FF_PROFILE = None
+SESSION = SDIR = RUN = ENVFILE = EVENTS = REFDIR = AGENTS = FF_PROFILE = None
+
+# Who sends the request, as the client names it; see handle().
+AGENT = "anonymous"
+PERSON = "person"  # input from a person using a preview
+
+# How long a request waits for its turn on a session before giving up.
+TURN_SECONDS = 15.0
+
+# A caller that acted this recently is shown as active, and one quiet for
+# longer than FORGET_SECONDS is dropped from the board.
+ACTIVE_SECONDS = 120
+FORGET_SECONDS = 3600
+
+# Said along with the reply: windows brought forward and the like.
+NOTES = []
+
+# What this caller did in this request, and the window it last saw.
+DID = []
+SAW = None
+
+# Set once a step of this request has acted: the keyboard focus is then
+# where that step left it, and is not moved to the caller's window.
+ACTED = False
+
+# What the clipboard held before this request pasted, to be put back.
+CLIPBOARD = None
 
 # Set while a batch of steps runs (see cmd_do): single steps do not observe.
 IN_BATCH = False
@@ -78,7 +109,7 @@ def use_session(name):
     """Point this request at one session. Sessions on a host share the
     installed tools and nothing else: each has its own display, session bus,
     browser profile and event log."""
-    global SESSION, SDIR, RUN, ENVFILE, EVENTS, REFS, FF_PROFILE
+    global SESSION, SDIR, RUN, ENVFILE, EVENTS, REFDIR, AGENTS, FF_PROFILE
     ok = 0 < len(name) <= 32 and name[0].isalnum() and all(c.isalnum() or c in "-_" for c in name)
     if not ok or not name.isascii() or name != name.lower():
         raise Fail("a session name is 1-32 characters: lower-case letters, digits, - and _")
@@ -87,7 +118,8 @@ def use_session(name):
     RUN = os.path.join(SDIR, "run")
     ENVFILE = os.path.join(RUN, "env.sh")
     EVENTS = os.path.join(RUN, "events.jsonl")
-    REFS = os.path.join(RUN, "refs.json")
+    REFDIR = os.path.join(RUN, "refs")
+    AGENTS = os.path.join(RUN, "agents.json")
     FF_PROFILE = os.path.join(SDIR, "ffprofile")
 
 
@@ -148,6 +180,92 @@ def ensure_session(geometry):
     return True
 
 
+# --- turns -------------------------------------------------------------------
+
+def lock_path(kind):
+    """A lock file for this session on a local file system: locks on a home
+    directory shared over NFS are not reliable."""
+    folder = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"bash-screen-{os.getuid()}")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    key = hashlib.sha1(os.path.realpath(SDIR).encode()).hexdigest()[:16]
+    return os.path.join(folder, f"{key}.{kind}.lock")
+
+
+class Turn:
+    """The right to act on the session, held by one request at a time.
+
+    Focus, pointer, clipboard and the refs are shared by everyone on a
+    session, so requests that change them take turns. Reading text or a
+    picture needs no turn. The holder writes who it is into the lock file,
+    so that a request kept waiting can say whom it waits for.
+    """
+
+    def __init__(self):
+        self.fd = None
+        self.what = ""
+
+    def take(self, what):
+        self.what = what
+        fd = os.open(lock_path("turn"), os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.time() + TURN_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    holder = self.holder(fd)
+                    os.close(fd)
+                    raise Fail(f"the session is busy: {holder}; try again, or use a session of your own")
+                time.sleep(0.05)
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps({"agent": AGENT, "what": what, "since": time.time()}).encode(), 0)
+        self.fd = fd
+
+    @staticmethod
+    def holder(fd):
+        try:
+            held = json.loads(os.pread(fd, 4096, 0) or b"{}")
+            return f'{held["agent"]} has been running `{held["what"]}` for {time.time() - held["since"]:.0f} s'
+        except (OSError, ValueError, KeyError):
+            return "another request is running"
+
+    def give_up(self):
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)
+            self.fd = None
+
+    def pause(self, seconds):
+        """Let others act for a while, as `wait` does between its checks."""
+        if self.fd is None:
+            time.sleep(seconds)
+            return
+        self.give_up()
+        time.sleep(seconds)
+        self.take(self.what)
+
+
+TURN = Turn()
+
+
+def write_json(path, value):
+    """Replace a JSON file in one step, so that readers never see half of it."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = f"{path}.{os.getpid()}"
+    with open(temporary, "w", encoding="utf-8") as f:
+        json.dump(value, f, ensure_ascii=False)
+    os.replace(temporary, path)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
 # --- agent-desktop -----------------------------------------------------------
 
 def ad(env, *args, timeout=30):
@@ -176,6 +294,13 @@ def list_windows(env):
     return envelope.get("data", []) if envelope.get("ok") else []
 
 
+def window_info(window):
+    """A window as replies describe it. The id stays the same for as long as
+    the window is open; the title changes with its page."""
+    return {"title": window.get("title"), "app": window.get("app_name"), "focused": bool(window.get("is_focused")),
+            "id": window.get("id"), "pid": window.get("pid"), "bounds": window.get("bounds")}
+
+
 def current_window(env):
     windows = list_windows(env)
     for window in windows:
@@ -192,17 +317,24 @@ def visible_document(tree, title):
     Browsers keep hidden documents in the tree (Firefox preloads a new-tab
     page). The visible one is the document the window is titled after.
     """
-    names = []
+    names, selected_tabs = [], []
 
     def walk(node):
         if node.get("role") == "webarea" and node.get("name"):
             names.append(node["name"])
+        if node.get("role") == "tab" and "selected" in (node.get("states") or []):
+            selected_tabs.append(node.get("name"))
         for child in node.get("children", []):
             walk(child)
 
     walk(tree)
     matches = [n for n in names if title and title.startswith(n)]
-    return max(matches, key=len) if matches else None
+    if matches:
+        return max(matches, key=len)
+    # Some pages do not give the window their title, such as a new tab in
+    # Firefox: the selected tab tells which document is in front then.
+    matches = [n for n in names if n in selected_tabs]
+    return matches[0] if matches else None
 
 
 def listed_elements(node, found, show_all, document=None):
@@ -233,13 +365,17 @@ def listed_elements(node, found, show_all, document=None):
         listed_elements(child, found, show_all, document)
 
 
-def read_window(env, show_all=False, bounds=False):
-    """The current window and its elements, read now. Returns (window,
-    windows, elements, partial); elements is None, with a reason in its
-    place, when the window cannot be read."""
-    window, windows = current_window(env)
+def read_window(env, show_all=False, bounds=False, window=None):
+    """The current window, or the one given, and its elements, read now.
+    Returns (window, windows, elements, partial, document); elements is a
+    reason instead when the window cannot be read, and document is the name
+    of the page in front, when there is one."""
     if window is None:
-        return None, windows, "(no window is visible to the accessibility channel; use `look`)", False
+        window, windows = current_window(env)
+    else:
+        windows = list_windows(env)
+    if window is None:
+        return None, windows, "(no window is visible to the accessibility channel; use `look`)", False, None
     args = ["snapshot", "--window-id", window["id"]]
     if not show_all:
         args += ["-i", "--compact"]
@@ -247,22 +383,42 @@ def read_window(env, show_all=False, bounds=False):
         args.append("--include-bounds")
     envelope = ad(env, *args, timeout=40)
     if not envelope.get("ok"):
-        return window, windows, f"(accessibility channel failed: {ad_error(envelope)}; use `look`)", False
+        return window, windows, f"(accessibility channel failed: {ad_error(envelope)}; use `look`)", False, None
     data = envelope["data"]
     found = []
-    listed_elements(data["tree"], found, show_all, visible_document(data["tree"], window.get("title") or ""))
-    return window, windows, found, not data.get("complete", True)
+    document = visible_document(data["tree"], window.get("title") or "")
+    listed_elements(data["tree"], found, show_all, document)
+    return window, windows, found, not data.get("complete", True), document
 
 
-def last_observation():
-    try:
-        with open(REFS, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return None
+def refs_path(window_id):
+    return os.path.join(REFDIR, hashlib.sha1(window_id.encode()).hexdigest()[:16] + ".json")
 
 
-def give_refs(elements, before):
+def last_observation(window_id):
+    """The latest observation of a window, by anyone, with the refs it gave."""
+    return read_json(refs_path(window_id)) if window_id else None
+
+
+def observations():
+    """The latest observation of every window observed in this session."""
+    found = []
+    if os.path.isdir(REFDIR):
+        for name in os.listdir(REFDIR):
+            if name.endswith(".json"):
+                seen = read_json(os.path.join(REFDIR, name))
+                if seen:
+                    found.append(seen)
+    return found
+
+
+def next_ref():
+    """The number the next new ref gets. One count for the whole session, so
+    that refs of different windows never look alike."""
+    return read_json(os.path.join(REFDIR, "next"), 1)
+
+
+def give_refs(elements, before, number=None):
     """Give each element that can be acted on a ref of our own.
 
     An element keeps its ref from the observation before when it is still
@@ -271,7 +427,8 @@ def give_refs(elements, before):
     whose element has gone fails instead of landing somewhere else.
     """
     known = {tuple(e["key"]): e["id"] for e in (before or {}).get("elements", [])}
-    number = (before or {}).get("next", 1)
+    if number is None:
+        number = next_ref()
     seen = {}
     for element in elements:
         if not element["ad"]:
@@ -291,7 +448,7 @@ def give_refs(elements, before):
 def changes_since(before, window, elements, show_all):
     """What differs from the observation before, as lines, or None when the
     two cannot be compared or differ so much that the whole list reads better."""
-    if not before or before.get("window") != window["id"] or before.get("all") != show_all:
+    if not before or before.get("all") != show_all:
         return None
     old = {e["id"]: e["line"] for e in before["elements"]}
     new = {e["id"]: e["line"] for e in elements if e.get("id")}
@@ -303,26 +460,24 @@ def changes_since(before, window, elements, show_all):
     return lines
 
 
-def observe(env, show_all=False, brief=False):
+def observe(env, show_all=False, brief=False, window=None):
     """Read the current window and remember it as the latest observation.
     With `brief`, also say what changed since the one before."""
-    window, windows, elements, partial = read_window(env, show_all)
-    result = {
-        "windows": [
-            {"title": w.get("title"), "app": w.get("app_name"), "focused": bool(w.get("is_focused"))}
-            for w in windows
-        ]
-    }
+    window, windows, elements, partial, document = read_window(env, show_all, window=window)
+    result = {"windows": [window_info(w) for w in windows]}
     if not isinstance(elements, list):
         result.update(a11y=False, text=elements)
         return result
-    before = last_observation()
+    before = last_observation(window["id"])
     number = give_refs(elements, before)
     title = window.get("title") or ""
-    with open(REFS, "w", encoding="utf-8") as f:
-        json.dump({"next": number, "window": window["id"], "all": show_all, "title": title,
-                   "elements": [{k: e[k] for k in ("id", "key", "ad", "line")} for e in elements if e.get("id")]},
-                  f, ensure_ascii=False)
+    write_json(refs_path(window["id"]), {
+        "window": window["id"], "all": show_all, "title": title, "document": document,
+        "elements": [{k: e[k] for k in ("id", "key", "ad", "line")} for e in elements if e.get("id")]})
+    write_json(os.path.join(REFDIR, "next"), number)
+    forget_closed_windows(windows)
+    note_if_not_mine(window, windows)
+    note_window(window)
     header = f'window: {title} ({window.get("app_name")})'
     if partial:
         header += "  [partial]"
@@ -341,6 +496,30 @@ def observe(env, show_all=False, brief=False):
     return result
 
 
+def note_if_not_mine(window, windows):
+    """Say so when the window in front is not the one this caller used last:
+    someone else may have brought theirs forward."""
+    mine = None if ACTED else agent_entry().get("window")
+    if mine and mine != window.get("id"):
+        used = next((w for w in windows if w.get("id") == mine), None)
+        if used is not None:
+            NOTES.append(f'this is the window in front; the one you used last is '
+                         f'{json.dumps(used.get("title"), ensure_ascii=False)}, behind it')
+
+
+def forget_closed_windows(windows):
+    """Drop the refs of windows that are no longer open."""
+    if not windows:
+        return  # the list could not be read; nothing is known to have closed
+    open_ids = {w.get("id") for w in windows}
+    for seen in observations():
+        if seen.get("window") not in open_ids:
+            try:
+                os.remove(refs_path(seen["window"]))
+            except OSError:
+                pass
+
+
 def centre(bounds):
     if not bounds:
         return None
@@ -350,27 +529,73 @@ def centre(bounds):
 def target_of(env, req):
     """The element a request is aimed at, by ref or by name, as a dict:
     `ad` (its agent-desktop ref), `shown` (how the log names it) and, where
-    already known, `centre`. None for a request aimed at no element."""
+    already known, `centre`. A target by ref also has the observation it
+    comes from, and has been checked to be on the page in front (see aim).
+    None for a request aimed at no element."""
     if "ref" in req:
         short = req["ref"]
         if short.startswith("@"):
             return {"ad": short, "shown": short}
-        seen = last_observation()
-        if seen is None:
+        seen_all = observations()
+        if not seen_all:
             raise Fail("no observation yet" + see_observe("run `observe` before using a ref"))
-        for element in seen["elements"]:
-            if element["id"] == short:
-                return {"ad": element["ad"], "shown": short, "id": short, "all": seen.get("all", False)}
+        for seen in seen_all:
+            for element in seen["elements"]:
+                if element["id"] == short:
+                    return aim(env, {"ad": element["ad"], "shown": short, "id": short,
+                                     "all": seen.get("all", False), "seen": seen})
         raise Fail(f"{short} is not in the window any more" + see_observe("run `observe` for the current refs"))
     if req.get("name"):
         return find_by_name(env, req["name"])
     return None
 
 
+def bring_forward(env, window_id):
+    """Make this window the focused one, if it is still open. Returns its
+    entry from the window list, or None when it has closed."""
+    windows = list_windows(env)
+    window = next((w for w in windows if w.get("id") == window_id), None)
+    if window is None or window.get("is_focused"):
+        return window
+    envelope = ad(env, "--headed", "focus-window", "--window-id", window_id)
+    if not envelope.get("ok"):
+        raise Fail(f'cannot bring the window {json.dumps(window.get("title"), ensure_ascii=False)} '
+                   f"forward: {ad_error(envelope)}")
+    time.sleep(0.2)
+    NOTES.append(f'brought the window {json.dumps(window.get("title"), ensure_ascii=False)} forward')
+    return window
+
+
+def aim(env, target):
+    """Make sure a target by ref is where it was seen: its window in front,
+    and the page that window shows the same one. Clicks go to a position,
+    so without this one would land on whatever has come in front, such as
+    a pop-up or a tab opened since."""
+    seen = target["seen"]
+    window = bring_forward(env, seen["window"])
+    if window is None:
+        raise Fail(f'{target["shown"]} was in the window {json.dumps(seen.get("title"), ensure_ascii=False)}, '
+                   "which has closed" + see_observe("run `observe`"))
+    title = window.get("title") or ""
+    document = seen.get("document")
+    if (title.startswith(document) if document else title == seen.get("title")):
+        return target
+    # The window shows something else now (another tab, another page, or a
+    # new title): look for the element in what is shown.
+    _, _, elements, _, now = read_window(env, show_all=target["all"], bounds=True, window=window)
+    if isinstance(elements, list) and not (document and now is None):
+        give_refs(elements, seen, number=10 ** 9)  # new ones get refs no one has
+        for element in elements:
+            if element.get("id") == target["id"] and element.get("bounds"):
+                return dict(target, ad=element["ad"], centre=centre(element["bounds"]))
+    raise Fail(f'{target["shown"]} is not on the page in front: the window shows '
+               f"{json.dumps(title, ensure_ascii=False)} now" + see_observe("run `observe` for its refs"))
+
+
 def find_by_name(env, wanted):
     """The one element with this name, read now. The name must match whole,
     or failing that be contained, without regard to case."""
-    _, _, elements, _ = read_window(env, bounds=True)
+    _, _, elements, _, _ = read_window(env, bounds=True)
     quoted = json.dumps(wanted, ensure_ascii=False)
     if not isinstance(elements, list):
         raise Fail(f"cannot look for {quoted}: {elements}")
@@ -393,18 +618,39 @@ def centre_of(env, target):
     envelope = ad(env, "get", target["ad"], "--property", "bounds")
     if envelope.get("ok"):
         return centre(envelope["data"].get("value"))
-    if envelope.get("error", {}).get("code") == "AMBIGUOUS_TARGET" and target.get("id"):
+    if target.get("id"):
         # agent-desktop will not find an element again that looks like its
-        # neighbours (three "Delete" buttons). Our own refs tell them apart
-        # by their order, so read the window again and take that one.
-        _, _, elements, _ = read_window(env, show_all=target["all"], bounds=True)
+        # neighbours (three "Delete" buttons), nor one from a snapshot it no
+        # longer keeps. Our own refs tell them apart by their order, so read
+        # the window again and take that one.
+        _, _, elements, _, _ = read_window(env, show_all=target["all"], bounds=True)
         if isinstance(elements, list):
-            give_refs(elements, last_observation())
+            give_refs(elements, target["seen"], number=10 ** 9)
             for element in elements:
                 if element.get("id") == target["id"]:
                     return centre(element["bounds"])
     raise Fail(f"{target['shown']}: {ad_error(envelope)} (the element may have gone"
                + see_observe("run `observe`") + ")")
+
+
+def own_window(env):
+    """Before a key press or a paste that names no element: bring forward the
+    window this caller last saw, if someone else's window has come in front.
+    Not once a step of the request has acted, since that step may have moved
+    the focus on purpose."""
+    if ACTED:
+        return
+    mine = agent_entry().get("window")
+    if not mine:
+        return
+    # Only when another window is in front. For a moment, such as while a
+    # page loads, no window may count as focused; trying then fails.
+    if not any(w.get("is_focused") and w.get("id") != mine for w in list_windows(env)):
+        return
+    try:
+        bring_forward(env, mine)
+    except Fail as error:
+        NOTES.append(f"{error}; the input went to the window in front")
 
 
 # --- pixels ------------------------------------------------------------------
@@ -430,15 +676,21 @@ def load_image(png_bytes):
 
 # --- events ------------------------------------------------------------------
 
-def log_event(summary, ok=True):
+def log_event(summary, ok=True, who=None):
+    """Add an action to the session's log, with who did it. Requests that
+    act hold the turn, so two never number an event alike."""
     seq = 0
     try:
         with open(EVENTS, "rb") as f:
             seq = sum(1 for _ in f)
     except OSError:
         pass
+    who = who or AGENT
     with open(EVENTS, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"seq": seq + 1, "t": time.time(), "ok": ok, "what": summary}, ensure_ascii=False) + "\n")
+        f.write(json.dumps({"seq": seq + 1, "t": time.time(), "ok": ok, "what": summary, "who": who},
+                           ensure_ascii=False) + "\n")
+    if who in (AGENT, PERSON):
+        DID.append(summary)
 
 
 def read_events(limit):
@@ -449,13 +701,152 @@ def read_events(limit):
         return []
 
 
+# --- callers -----------------------------------------------------------------
+
+def clean_name(name):
+    """A caller's name as the client gave it, kept short and printable."""
+    name = "".join(c for c in str(name or "") if c.isprintable()).strip()[:40]
+    return name or "anonymous"
+
+
+def update_agents(change):
+    """Apply change(entries) to this session's callers, under a short lock of
+    their own: requests that do not act still say who made them."""
+    fd = os.open(lock_path("agents"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        entries = read_json(AGENTS, {}) or {}
+        change(entries)
+        now = time.time()
+        write_json(AGENTS, {k: v for k, v in entries.items() if now - v.get("at", 0) < FORGET_SECONDS})
+    finally:
+        os.close(fd)
+
+
+def agent_entry(name=None):
+    return (read_json(AGENTS, {}) or {}).get(name or AGENT, {})
+
+
+def note_window(window):
+    """Remember the window this request saw last, as the caller's window."""
+    global SAW
+    SAW = window
+
+
+def news_for_caller(entry, events):
+    """What others did on this session since this caller's last request, as
+    lines. Nothing for a caller seen for the first time."""
+    seen = entry.get("seen")
+    if seen is None:
+        return []
+    lines = []
+    for event in events:
+        if event.get("seq", 0) > seen and event.get("who", "") != AGENT:
+            what = event.get("what", "")
+            who = event.get("who") or "someone"
+            if who == PERSON and what.startswith("you: "):
+                what = what[len("you: "):]
+            lines.append(f"{who}: {what}")
+    if len(lines) > 6:
+        lines = lines[:2] + [f"... {len(lines) - 5} more ..."] + lines[-3:]
+    return lines
+
+
+def record_caller(events_before):
+    """After a request: what the caller did, where, and how far it has read
+    the log."""
+    last_seq = max([e.get("seq", 0) for e in read_events(1)] + [events_before])
+
+    def change(entries):
+        entry = entries.setdefault(AGENT, {})
+        entry.update(at=time.time(), seen=last_seq, waiting=None)
+        if DID:
+            entry["did"] = DID[-1] if len(DID) == 1 else f"{DID[-1]} (and {len(DID) - 1} before it)"
+        if SAW is not None:
+            entry.update(window=SAW.get("id"), title=SAW.get("title"), app=SAW.get("app_name"))
+
+    update_agents(change)
+
+
+def note_viewer():
+    """A preview or viewer fetched a picture: show it on the board, at most
+    once every few seconds."""
+    name = f"{AGENT} (viewer)"
+    if time.time() - agent_entry(name).get("at", 0) < 5:
+        return
+    update_agents(lambda entries: entries.setdefault(name, {}).update(at=time.time(), viewer=True))
+
+
+def turn_holder():
+    """Who holds the turn on the current session right now, or None."""
+    try:
+        fd = os.open(lock_path("turn"), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return None
+    except BlockingIOError:
+        return Turn.holder(fd)
+    finally:
+        os.close(fd)
+
+
+def session_agents():
+    """Everyone seen on the current session within FORGET_SECONDS, newest
+    first, as `agents`, and who holds the turn now, as `busy`."""
+    entries = read_json(AGENTS, {}) or {}
+    rows = [{"agent": name, "ago": round(time.time() - entry.get("at", 0)),
+             **{k: entry.get(k) for k in ("did", "title", "app", "window", "waiting", "task", "viewer")}}
+            for name, entry in entries.items()]
+    rows.sort(key=lambda row: row["ago"])
+    return {"agents": rows, "busy": turn_holder()}
+
+
+def board():
+    """Everyone seen on the host's sessions within FORGET_SECONDS, newest first."""
+    rows = []
+    for session in list_sessions():
+        use_session(session["name"])
+        here = session_agents()
+        holder = here["busy"] if session.get("running") else None
+        for row in here["agents"]:
+            rows.append(dict(row, session=session["name"], running=session.get("running", False), busy=holder))
+    rows.sort(key=lambda row: row["ago"])
+    return rows
+
+
 # --- commands ----------------------------------------------------------------
 
 def after_action(env, summary):
     """Settle, log, and return the fresh observation that every action reports."""
+    global ACTED
+    ACTED = True
     time.sleep(SETTLE_SECONDS)
     log_event(summary)
     return {} if IN_BATCH else observe(env, brief=True)
+
+
+def paste(env, text):
+    """Paste text at the keyboard focus. The clipboard is put back as it was
+    when the request ends (see handle), so that callers do not find each
+    other's text in it."""
+    global CLIPBOARD
+    if CLIPBOARD is None:
+        before = ad(env, "clipboard-get")
+        CLIPBOARD = (before.get("data") or {}).get("text") or "" if before.get("ok") else ""
+    for args in (["clipboard-set", text], ["press", "ctrl+v"]):
+        envelope = ad(env, *args)
+        if not envelope.get("ok"):
+            raise Fail(ad_error(envelope))
+
+
+def restore_clipboard(env):
+    global CLIPBOARD
+    if CLIPBOARD is not None:
+        ad(env, "clipboard-set", CLIPBOARD) if CLIPBOARD else ad(env, "clipboard-clear")
+        CLIPBOARD = None
 
 
 def cmd_click(env, req):
@@ -513,16 +904,15 @@ def cmd_type(env, req):
             raise Fail(ad_error(click))
         envelope = None
     if envelope is None:
-        # No target element: paste into whatever has keyboard focus.
-        for args in (["clipboard-set", text], ["press", "ctrl+v"]):
-            envelope = ad(env, *args)
-            if not envelope.get("ok"):
-                raise Fail(ad_error(envelope))
+        if target is None:
+            own_window(env)  # no element named: paste at the keyboard focus
+        paste(env, text)
     shown = text if len(text) <= 40 else text[:37] + "..."
     return after_action(env, f"type {shown_target} {json.dumps(shown, ensure_ascii=False)}".replace("  ", " "))
 
 
 def cmd_key(env, req):
+    own_window(env)
     for combo in req["keys"]:
         envelope = ad(env, "press", combo)
         if not envelope.get("ok"):
@@ -577,7 +967,7 @@ def cmd_input(env, req):
         for args in steps:
             envelope = ad(env, *args)
             if not envelope.get("ok"):
-                log_event(f"you: {summary} failed", ok=False)
+                log_event(f"you: {summary} failed", ok=False, who=PERSON)
                 raise Fail(f"{summary}: {ad_error(envelope)}")
         done.append(summary)
     # Runs of the same kind read better as one line.
@@ -588,13 +978,23 @@ def cmd_input(env, req):
         else:
             merged.append(summary)
     for summary in merged:
-        log_event("you: " + summary)
+        log_event("you: " + summary, who=PERSON)
     return {"done": len(done)}
 
 
+def callers_window(env):
+    """The window this caller used last, while it is open and nothing in this
+    request has acted yet; otherwise the window in front."""
+    window, windows = current_window(env)
+    mine = None if ACTED else agent_entry().get("window")
+    if mine and (window is None or window.get("id") != mine):
+        window = next((w for w in windows if w.get("id") == mine), window)
+    return window
+
+
 def window_strings(env):
-    """Title of the current window and every name and value in it, for `wait`."""
-    window, _ = current_window(env)
+    """Title of the caller's window and every name and value in it, for `wait`."""
+    window = callers_window(env)
     if window is None:
         return "", []
     title = window.get("title") or ""
@@ -737,9 +1137,10 @@ def read_text(env, title):
 
 def cmd_text(env, req):
     """The text of the current window, without refs: for reading a page."""
-    window, _ = current_window(env)
+    window, windows = current_window(env)
     if window is None:
         raise Fail("no window is visible to the accessibility channel; use `look`")
+    note_if_not_mine(window, windows)
     title = window.get("title") or ""
     result = {"title": title, "app": window.get("app_name")}
     lines = read_text(env, title)
@@ -773,6 +1174,8 @@ def cmd_wait(env, req):
     wanted = [f"{label} {json.dumps(value, ensure_ascii=False)}"
               for label, value in (("text", text), ("gone", gone), ("title", title)) if value]
     summary = "wait " + ", ".join(wanted + (["stable"] if stable else []))
+    waiting = ", ".join(wanted) or "the screen to stop changing"
+    update_agents(lambda entries: entries.setdefault(AGENT, {}).update(waiting=waiting, at=time.time()))
     started = time.time()
     last_picture, seen_title = None, ""
     while True:
@@ -794,14 +1197,14 @@ def cmd_wait(env, req):
         waited = time.time() - started
         if not unmet:
             log_event(f"{summary} ({waited:.1f} s)")
-            result = {} if IN_BATCH else observe(env, brief=True)
+            result = {} if IN_BATCH else observe(env, brief=True, window=callers_window(env))
             result["waited"] = round(waited, 1)
             return result
         if waited >= timeout:
             log_event(f"{summary} timed out", ok=False)
             where = f"; the window is titled {json.dumps(seen_title, ensure_ascii=False)}" if seen_title else ""
             raise Fail(f"waited {timeout:g} s but " + " and ".join(unmet) + where)
-        time.sleep(0.5)
+        TURN.pause(0.5)
 
 
 def cmd_do(env, req):
@@ -983,13 +1386,58 @@ def cmd_frame(env, req):
     return result
 
 
+# Requests that change what is on the screen, or the refs, take turns.
+ACTING = {"start", "stop", "observe", "click", "type", "key", "scroll", "drag", "launch", "input", "wait", "do"}
+
+
 def handle(req):
+    global AGENT
+    AGENT = clean_name(req.get("agent"))
     cmd = req.get("cmd")
     if cmd == "version":
         return {"version": VERSION}
     if cmd == "sessions":
         return {"sessions": list_sessions()}
+    if cmd == "board":
+        return {"board": board()}
     use_session(req.get("session") or DEFAULT_SESSION)
+    if cmd == "task":
+        task = (req.get("text") or "").strip()[:120] or None
+        update_agents(lambda entries: entries.setdefault(AGENT, {}).update(task=task, at=time.time()))
+        return {"task": task}
+    viewer = cmd == "frame" or (cmd == "look" and bool(req.get("events")))
+    caller = cmd not in ("status",) and not viewer and cmd != "input"
+    if cmd in ACTING:
+        TURN.take(cmd)
+    others = []
+    events = []
+
+    def told():
+        """What comes along with the reply, or with the error."""
+        return {k: v for k, v in (("others", others), ("notes", list(NOTES))) if v}
+
+    try:
+        if caller:
+            events = read_events(10 ** 6)
+            others = news_for_caller(agent_entry(), events)
+        try:
+            reply = run_command(cmd, req)
+        except Fail as error:
+            error.reply.update({k: v for k, v in told().items() if k not in error.reply})
+            raise
+        return {**reply, **told()}
+    finally:
+        TURN.give_up()
+        if viewer and os.path.isdir(RUN):
+            note_viewer()
+        elif caller and os.path.isdir(RUN):
+            record_caller(max([e.get("seq", 0) for e in events] + [0]))
+        elif cmd == "input" and os.path.isdir(RUN):
+            update_agents(lambda entries: entries.setdefault(PERSON, {}).update(
+                at=time.time(), did=(DID[-1] if DID else "input").removeprefix("you: ")))
+
+
+def run_command(cmd, req):
     if cmd == "stop":
         session_sh("stop")
         if req.get("forget"):
@@ -1004,7 +1452,7 @@ def handle(req):
         env = session_env()
         _, windows = current_window(env)
         return {"running": True, "display": env.get("DISPLAY"), "vnc_socket": os.path.join(RUN, "vnc.sock"),
-                "windows": [{"title": w.get("title"), "app": w.get("app_name")} for w in windows],
+                "windows": [window_info(w) for w in windows],
                 "events": len(read_events(10 ** 6))}
     if cmd == "frame" and not session_running():
         return {"running": False}
@@ -1017,14 +1465,16 @@ def handle(req):
     if cmd == "observe":
         return observe(env, show_all=bool(req.get("all")))
     if cmd == "windows":
-        return {"windows": [{"title": w.get("title"), "app": w.get("app_name"), "focused": bool(w.get("is_focused"))}
-                            for w in list_windows(env)]}
+        return {"windows": [window_info(w) for w in list_windows(env)]}
     table = {"click": cmd_click, "type": cmd_type, "key": cmd_key, "scroll": cmd_scroll,
              "launch": cmd_launch, "drag": cmd_drag, "look": cmd_look, "frame": cmd_frame, "input": cmd_input,
              "wait": cmd_wait, "do": cmd_do, "text": cmd_text}
     if cmd not in table:
         raise Fail(f"unknown command: {cmd}")
-    return table[cmd](env, req)
+    try:
+        return table[cmd](env, req)
+    finally:
+        restore_clipboard(env)
 
 
 def main():

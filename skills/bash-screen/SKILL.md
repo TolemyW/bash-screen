@@ -176,6 +176,14 @@ bash-screen sessions
 - A session is a separate screen with its own apps and browser profile. If
   another agent or person may be using `main`, work in a session of your own:
   set `BASH_SCREEN_SESSION=<name>` for your shell and stop it when done.
+- `bash-screen board` shows who else works on the host, in which window,
+  and what they wait for. When you share a session, say what you do with
+  `bash-screen task "<one line>"` (no account names or secrets) and work in
+  a window of your own (`firefox --new-window`), not a tab.
+- In a shared session, replies end with `others on this session since your
+  last command:` and what they did; read it before you rely on the page.
+  `(brought the window ... forward)` means another window was in front.
+  `the session is busy` means another caller is acting: try again.
 - `BASH_SCREEN_HOST` does the same for the host.
 - The host `local` is this machine, without SSH (Linux only).
 - `stop` keeps the browser profile, so logins survive. `stop --forget`

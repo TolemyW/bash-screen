@@ -60,6 +60,13 @@ headings.
   takes over the ref of the one before, and the last ref is reported gone.
 - An element whose name changes, such as a button going from `Save` to
   `Saving…`, counts as one gone and one new.
+- Refs are kept per window, and numbered across the session, so refs of two
+  windows never look alike. Going back to a window that was observed before
+  keeps the refs it had then. The refs of a window go when it closes.
+- A ref can be used while its window is behind another one: an action by
+  ref first brings that window forward. If the window now shows another page
+  or tab than when the ref was seen, the action fails with `e12 is not on the
+  page in front` instead of acting on whatever is there.
 
 After an action, a `wait` or a `do`, the reply says what changed since the
 observation before:
@@ -72,9 +79,9 @@ window: Orders — Mozilla Firefox (firefox-bin)
 - [e27] button "Delete"
 ```
 
-- The whole list is printed instead when the current window is another one,
-  when the observation before was made with `--all`, or when more than half
-  of the elements (and more than 12) changed.
+- The whole list is printed instead when the window was not observed
+  before, when the observation before was made with `--all`, or when more
+  than half of the elements (and more than 12) changed.
 - `observe` always prints the whole list.
 - With `--json`, `text` is always the whole list and `brief`, when present,
   is the report of changes.
@@ -192,6 +199,54 @@ last minutes given with `--since <minutes>`.
 - When several agents use one session, their calls are counted together and
   the time between calls means less.
 
+## Sharing a session
+
+Several agents, and a person at a viewer, can use one session. Each request
+says who sends it: `BASH_SCREEN_AGENT` when it is set, otherwise the program
+that runs `bash-screen`, found above the shells that pass the command on,
+such as `claude-4242`. A person's input from a viewer is shown as `person`.
+
+- **Turns.** Requests that act or observe take turns; reading with `text`,
+  `look` and `windows` does not wait. `wait` lets others act between its
+  checks. A request that waits longer than 15 seconds for its turn fails with
+  who holds it: `the session is busy: agent-a has been running launch for
+  16 s`.
+- **Your window.** The window a caller observed last is its own. `key`, and
+  `type` without a ref, bring it forward first when another window has come
+  in front, and say so: `(brought the window "Orders — Mozilla Firefox"
+  forward)`. `wait` checks its own window, wherever it is. `observe` and
+  `text` read the window in front, and say when that is not the caller's.
+  Within one `do`, only the first step does this: after a step has acted, the
+  focus is where that step left it.
+- **What others did.** A reply ends with what others did on the session since
+  the caller's last command:
+
+  ```
+  others on this session since your last command:
+    agent-b: click e41 at 300,212
+    person: type "hello"
+  ```
+
+  With `--json` the reply has `others`, and `notes` for lines such as the one
+  above about a window brought forward.
+- **The clipboard.** A paste puts back what the clipboard held before, once
+  the request is done.
+- **The board.** `bash-screen board` shows, for each session of the host,
+  everyone seen in the last hour: the window they work in, what they did
+  last and when, what they wait for, and their task. `bash-screen task
+  "<what you are doing>"` sets the one-line task; `task --done` clears it.
+  Viewers that show the screen are listed as watching. Task lines are stored
+  on the host and shown to everyone, so keep account names and secrets out
+  of them.
+
+```sh
+BASH_SCREEN_AGENT=agent-a bash-screen task filling the signup form
+bash-screen board
+```
+
+Work that can run side by side still goes best in separate sessions: they do
+not share focus, windows or turns.
+
 ## Input from a viewer
 
 `bash-screen input` is for a program that shows the screen to a person, such
@@ -222,8 +277,8 @@ A viewer takes its pictures with `bash-screen look --viewer`, which differs
 from a plain `look` in three ways:
 
 - With `--json`, the reply also has `events`, the last 60 entries of the
-  action log (each with `seq`, `ok` and `what`), and the `host` and `session`
-  the picture is of.
+  action log (each with `seq`, `ok`, `what` and `who`), and the `host` and
+  `session` the picture is of.
 - It records that a viewer of that session is open. For ten seconds after,
   commands in the Herdr app do not open a pane for that session.
 - It does not open the preview pane.
@@ -333,6 +388,7 @@ remote_dir = "~/tools/bash-screen"
 | `BASH_SCREEN_CONFIG` | Use this config file |
 | `BASH_SCREEN_HOST` | Host to act on, as `--host` |
 | `BASH_SCREEN_SESSION` | Session to act on, as `--session` |
+| `BASH_SCREEN_AGENT` | The name this caller is known by to others on the session |
 | `BASH_SCREEN_NO_PREVIEW` | Do not open the preview pane |
 | `BASH_SCREEN_BUILD_FROM_SOURCE` | Build from source at install time instead of downloading a binary |
 | `BASH_SCREEN_DEBUG` | Make the preview log the timing of each redraw to `~/.local/state/bash-screen/preview-timing.log` |
@@ -344,6 +400,10 @@ remote_dir = "~/tools/bash-screen"
   has been tried, and Chrome itself has not.
 - When a dialog covers a page, `observe` still lists the covered elements,
   ahead of the dialog's own.
+- An action by ref brings its window forward, but a smaller window kept on
+  top of it, or a dialog drawn inside the page, can still take the click.
+- Callers are told apart by name only. Two agents started from the same
+  program process, or both given one `BASH_SCREEN_AGENT`, count as one.
 - A dropped connection is not resumed, and a repeated request is not
   recognised as a repeat.
 - A session shares the remote user's home directory; only the display and the
