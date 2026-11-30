@@ -70,7 +70,9 @@ bash-screen type --ref e7 hello
 bash-screen key ctrl+l
 bash-screen scroll --ref e40
 bash-screen drag 200,300 600,300
-bash-screen text               # the text of the page
+bash-screen text               # the text of the page; --tab 3 for a Firefox tab behind
+bash-screen tabs               # the Firefox tabs and their addresses
+bash-screen tab 3              # show a tab, by number or by text from its title or address
 bash-screen look               # screenshot saved locally as PNG
 bash-screen wait --text Saved  # until an element contains the text; also --gone, --title
 bash-screen stats              # where the time of the recent calls went

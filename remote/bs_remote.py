@@ -365,17 +365,247 @@ def listed_elements(node, found, show_all, document=None):
         listed_elements(child, found, show_all, document)
 
 
+# --- browsers, read through AT-SPI itself ------------------------------------
+#
+# agent-desktop walks the documents of every open tab and gives up after a few
+# seconds, so with many tabs open the page in front is often left out. The
+# browser window says which document it shows (the "embeds" relation, as
+# screen readers use it), and each tab says which pane is its own, so these
+# are read directly: only the page in front for `observe`, any tab for `tabs`
+# and `text --tab`. Elements read this way carry "atspi" where others carry an
+# agent-desktop ref, and are acted on by position.
+
+BROWSERS = {"firefox", "firefox-bin", "firefox-esr"}
+ATSPI_ROLES = {
+    "push button": "button", "toggle button": "button", "link": "link", "entry": "textfield",
+    "password text": "textfield", "spin button": "textfield", "combo box": "combobox", "check box": "checkbox",
+    "radio button": "radiobutton", "menu item": "menuitem", "check menu item": "menuitem",
+    "radio menu item": "menuitem", "page tab": "tab", "document web": "webarea", "tree item": "treeitem",
+    "list item": "listitem", "slider": "slider", "switch": "switch",
+}
+ATSPI_ACTING = {"button", "link", "textfield", "combobox", "checkbox", "radiobutton", "menuitem", "tab",
+                "treeitem", "slider", "switch"}
+CLICKABLE = {"click", "press", "jump", "activate", "switch", "check", "uncheck", "open", "expand", "collapse",
+             "select", "toggle"}
+NOT_ACTING = NOISE_ROLES | {"webarea", "frame", "label", "menubar"}
+ATSPI_LIMIT = (6000, 10.0)  # elements and seconds before a read stops and says it is partial
+
+
+def atspi(env):
+    """The AT-SPI bindings, connected to the session's bus, or None where the
+    host lacks them."""
+    os.environ.update(env)
+    try:
+        import gi
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+        return Atspi
+    except (ImportError, ValueError):
+        return None
+
+
+def atspi_children(node):
+    try:
+        found = (node.get_child_at_index(i) for i in range(node.get_child_count()))
+        return [child for child in found if child is not None]
+    except Exception:
+        return []
+
+
+def browser_frame(env, window):
+    """(Atspi, frame) of a browser window, or None for any other window or
+    where AT-SPI cannot be used."""
+    if (window or {}).get("app_name") not in BROWSERS:
+        return None
+    Atspi = atspi(env)
+    if Atspi is None:
+        return None
+    title = window.get("title") or ""
+    try:
+        for app in atspi_children(Atspi.get_desktop(0)):
+            for frame in atspi_children(app):
+                if (frame.get_role() == Atspi.Role.FRAME and frame.get_name() == title
+                        and frame.get_state_set().contains(Atspi.StateType.SHOWING)):
+                    return Atspi, frame
+    except Exception:
+        return None
+    return None
+
+
+def address_of(document):
+    try:
+        return document.get_document_attribute_value("DocURL") or None
+    except Exception:
+        return None
+
+
+def browser_tabs(Atspi, frame):
+    """The tabs of a browser window in order: each with its title, whether
+    it is the one shown, its document and that document's address."""
+    found = []
+
+    def walk(node, depth):
+        if depth > 14:
+            return
+        role = node.get_role()
+        if role == Atspi.Role.PAGE_TAB:
+            found.append(node)
+            return
+        if role == Atspi.Role.DOCUMENT_WEB:
+            return
+        for child in atspi_children(node):
+            walk(child, depth + 1)
+
+    walk(frame, 0)
+    tabs = []
+    for tab in found:
+        pane = next((r.get_target(0) for r in tab.get_relation_set()
+                     if r.get_relation_type() == Atspi.RelationType.LABEL_FOR and r.get_n_targets()), None)
+        document = None
+        if pane is not None:
+            stack = [(pane, 0)]
+            while stack and document is None:
+                node, depth = stack.pop()
+                if node.get_role() == Atspi.Role.DOCUMENT_WEB:
+                    document = node
+                elif depth < 8:
+                    stack += [(child, depth + 1) for child in atspi_children(node)]
+        tabs.append({"node": tab, "title": tab.get_name() or "",
+                     "selected": tab.get_state_set().contains(Atspi.StateType.SELECTED),
+                     "document": document, "address": address_of(document) if document else None})
+    return tabs
+
+
+def atspi_value(Atspi, node, role_name):
+    try:
+        iface = node.get_text_iface()
+        if iface is not None and role_name in ("entry", "password text", "spin button", "combo box"):
+            text = Atspi.Text.get_text(iface, 0, Atspi.Text.get_character_count(iface))
+            return "*" * len(text) if role_name == "password text" else text
+        if role_name == "combo box":
+            for child in atspi_children(node):
+                if child.get_role_name() == "entry":
+                    return atspi_value(Atspi, child, "entry")
+        value = node.get_value_iface()
+        if value is not None:
+            return Atspi.Value.get_current_value(value)
+    except Exception:
+        pass
+    return None
+
+
+def clickable(node):
+    try:
+        action = node.get_action_iface()
+        if action is None:
+            return False
+        return any(action.get_action_name(i) in CLICKABLE for i in range(action.get_n_actions()))
+    except Exception:
+        return False
+
+
+def read_browser(env, window, show_all):
+    """The elements of a browser window read through AT-SPI: its toolbars and
+    tabs, and of the pages only the one in front. Returns (elements, partial,
+    document, address), or None when the window cannot be read this way."""
+    framed = browser_frame(env, window)
+    if framed is None:
+        return None
+    Atspi, frame = framed
+    S = Atspi.StateType
+    document = next((r.get_target(0) for r in frame.get_relation_set()
+                     if r.get_relation_type() == Atspi.RelationType.EMBEDS and r.get_n_targets()), None)
+    found, started, cut = [], time.time(), [False]
+    limit, seconds = ATSPI_LIMIT
+
+    def walk(node, depth):
+        if cut[0] or depth > 80:
+            return
+        if len(found) >= limit or time.time() - started > seconds:
+            cut[0] = True
+            return
+        try:
+            states = node.get_state_set()
+            role_name = node.get_role_name()
+        except Exception:
+            return
+        if not states.contains(S.VISIBLE):
+            return  # closed menus and panels; scrolled out of view is still visible
+        role = ATSPI_ROLES.get(role_name, role_name.replace(" ", ""))
+        if role == "webarea" and not states.contains(S.SHOWING):
+            return  # the page of a tab behind
+        name = " ".join((node.get_name() or "").split())
+        # Firefox lets labels and some containers be clicked too; listing
+        # them would only repeat the field or the items they hold.
+        acting = role in ATSPI_ACTING or (bool(name) and role not in NOT_ACTING and clickable(node))
+        if (acting and not (role in NOISE_ROLES and not name)) or (show_all and name) or role == "webarea":
+            parts = [role]
+            if name:
+                parts.append(json.dumps(name[:120], ensure_ascii=False))
+            value = atspi_value(Atspi, node, role_name) if acting else None
+            if value not in (None, ""):
+                parts.append("= " + json.dumps(str(value)[:120], ensure_ascii=False))
+            marks = [label for state, label in ((S.CHECKED, "checked"), (S.SELECTED, "selected"),
+                                                (S.EXPANDED, "expanded"), (S.FOCUSED, "focused"))
+                     if states.contains(state)]
+            if acting and not states.contains(S.ENABLED):
+                marks.insert(0, "disabled")
+            if marks:
+                parts.append("(" + ",".join(marks) + ")")
+            try:
+                box = Atspi.Component.get_extents(node, Atspi.CoordType.SCREEN)
+                bounds = {"x": box.x, "y": box.y, "width": box.width, "height": box.height}
+            except Exception:
+                bounds = None
+            found.append({"ad": "atspi", "role": role, "name": name, "line": " ".join(parts),
+                          "bounds": bounds, "node": node})
+        for child in atspi_children(node):
+            walk(child, depth + 1)
+
+    try:
+        walk(frame, 0)
+    except Exception:
+        return None
+    name = document.get_name() if document is not None else None
+    return found, cut[0], name, address_of(document) if document is not None else None
+
+
+def scroll_into_view(env, element, window):
+    """Scroll an element read through AT-SPI into view when it is outside the
+    window, and return its centre on the screen then."""
+    bounds = element.get("bounds")
+    area = (window or {}).get("bounds") or {}
+    if bounds and area and element.get("node") is not None:
+        x, y = centre(bounds)
+        inside = (area["x"] <= x < area["x"] + area["width"]) and (area["y"] <= y < area["y"] + area["height"])
+        if not inside:
+            Atspi = atspi(env)
+            try:
+                Atspi.Component.scroll_to(element["node"], Atspi.ScrollType.ANYWHERE)
+                time.sleep(SETTLE_SECONDS)
+                box = Atspi.Component.get_extents(element["node"], Atspi.CoordType.SCREEN)
+                bounds = {"x": box.x, "y": box.y, "width": box.width, "height": box.height}
+            except Exception:
+                pass
+    return centre(bounds)
+
+
 def read_window(env, show_all=False, bounds=False, window=None):
     """The current window, or the one given, and its elements, read now.
     Returns (window, windows, elements, partial, document); elements is a
     reason instead when the window cannot be read, and document is the name
-    of the page in front, when there is one."""
+    of the page in front, when there is one. A browser window also gets the
+    address of that page, as window["address"]."""
     if window is None:
         window, windows = current_window(env)
     else:
         windows = list_windows(env)
     if window is None:
         return None, windows, "(no window is visible to the accessibility channel; use `look`)", False, None
+    browser = read_browser(env, window, show_all)
+    if browser is not None:
+        found, partial, document, window["address"] = browser
+        return window, windows, found, partial, document
     args = ["snapshot", "--window-id", window["id"]]
     if not show_all:
         args += ["-i", "--compact"]
@@ -473,6 +703,7 @@ def observe(env, show_all=False, brief=False, window=None):
     title = window.get("title") or ""
     write_json(refs_path(window["id"]), {
         "window": window["id"], "all": show_all, "title": title, "document": document,
+        "address": window.get("address"),
         "elements": [{k: e[k] for k in ("id", "key", "ad", "line")} for e in elements if e.get("id")]})
     write_json(os.path.join(REFDIR, "next"), number)
     forget_closed_windows(windows)
@@ -482,11 +713,17 @@ def observe(env, show_all=False, brief=False, window=None):
     if partial:
         header += "  [partial]"
     lines = [(f'[{e["id"]}] ' if e.get("id") else "     ") + e["line"] for e in elements]
-    result.update(a11y=True, text="\n".join([header] + lines), elements=len(lines))
+    address = window.get("address")
+    shown = [header] + ([f"address: {address}"] if address else [])
+    result.update(a11y=True, text="\n".join(shown + lines), elements=len(lines))
+    if address:
+        result["address"] = address
     changes = changes_since(before, window, elements, show_all) if brief else None
     if changes is not None:
         if before.get("title") != title:
             header += f'  [was: {before.get("title")}]'
+        if address and address != before.get("address"):
+            header += f"\naddress: {address}"
         if changes:
             same = len(lines) - sum(1 for line in changes if line[0] in "+~")
             summary = f"{len(changes)} changed (+ new, ~ different, - gone); the other {same} elements and their refs are as before"
@@ -587,7 +824,7 @@ def aim(env, target):
         give_refs(elements, seen, number=10 ** 9)  # new ones get refs no one has
         for element in elements:
             if element.get("id") == target["id"] and element.get("bounds"):
-                return dict(target, ad=element["ad"], centre=centre(element["bounds"]))
+                return dict(target, ad=element["ad"], centre=scroll_into_view(env, element, window))
     raise Fail(f'{target["shown"]} is not on the page in front: the window shows '
                f"{json.dumps(title, ensure_ascii=False)} now" + see_observe("run `observe` for its refs"))
 
@@ -595,7 +832,7 @@ def aim(env, target):
 def find_by_name(env, wanted):
     """The one element with this name, read now. The name must match whole,
     or failing that be contained, without regard to case."""
-    _, _, elements, _, _ = read_window(env, bounds=True)
+    window, _, elements, _, _ = read_window(env, bounds=True)
     quoted = json.dumps(wanted, ensure_ascii=False)
     if not isinstance(elements, list):
         raise Fail(f"cannot look for {quoted}: {elements}")
@@ -607,7 +844,7 @@ def find_by_name(env, wanted):
     if len(found) > 1:
         some = "; ".join(e["line"] for e in found[:6]) + ("; ..." if len(found) > 6 else "")
         raise Fail(f"{len(found)} elements are named {quoted} ({some})" + see_observe("run `observe` and use a ref"))
-    return {"ad": found[0]["ad"], "shown": quoted, "centre": centre(found[0]["bounds"])}
+    return {"ad": found[0]["ad"], "shown": quoted, "centre": scroll_into_view(env, found[0], window)}
 
 
 def centre_of(env, target):
@@ -615,20 +852,24 @@ def centre_of(env, target):
     known position."""
     if "centre" in target:
         return target["centre"]
-    envelope = ad(env, "get", target["ad"], "--property", "bounds")
-    if envelope.get("ok"):
-        return centre(envelope["data"].get("value"))
+    if target["ad"] == "atspi":
+        envelope = {"error": {"code": "NOT_FOUND", "message": "not found when the window was read again"}}
+    else:
+        envelope = ad(env, "get", target["ad"], "--property", "bounds")
+        if envelope.get("ok"):
+            return centre(envelope["data"].get("value"))
     if target.get("id"):
         # agent-desktop will not find an element again that looks like its
         # neighbours (three "Delete" buttons), nor one from a snapshot it no
-        # longer keeps. Our own refs tell them apart by their order, so read
+        # longer keeps, and an element read through AT-SPI has no handle
+        # that lasts. Our own refs tell them apart by their order, so read
         # the window again and take that one.
-        _, _, elements, _, _ = read_window(env, show_all=target["all"], bounds=True)
+        window, _, elements, _, _ = read_window(env, show_all=target["all"], bounds=True)
         if isinstance(elements, list):
             give_refs(elements, target["seen"], number=10 ** 9)
             for element in elements:
                 if element.get("id") == target["id"]:
-                    return centre(element["bounds"])
+                    return scroll_into_view(env, element, window)
     raise Fail(f"{target['shown']}: {ad_error(envelope)} (the element may have gone"
                + see_observe("run `observe`") + ")")
 
@@ -892,17 +1133,25 @@ def cmd_type(env, req):
     text = req["text"]
     target = target_of(env, req)
     shown_target = target["shown"] if target else ""
-    envelope = ad(env, "--headed", "type", target["ad"], text) if target else None
+
+    def focus_by_click(failure):
+        at = centre_of(env, target)
+        click = ad(env, "--headed", "mouse-click", "--xy", f"{at[0]},{at[1]}") if at else failure
+        if not click.get("ok"):
+            raise Fail(ad_error(click))
+
+    # agent-desktop types into an element it can find again by itself; an
+    # element read through AT-SPI is clicked to take the keyboard focus, and
+    # the text pasted there.
+    by_agent_desktop = target is not None and target["ad"] != "atspi"
+    envelope = ad(env, "--headed", "type", target["ad"], text) if by_agent_desktop else None
     if envelope is not None and not envelope.get("ok"):
         if envelope.get("error", {}).get("code") != "AMBIGUOUS_TARGET":
             raise Fail(ad_error(envelope))
-        # An element agent-desktop cannot tell from its neighbours: put the
-        # keyboard focus on it with a click, then paste as below.
-        at = centre_of(env, target)
-        click = ad(env, "--headed", "mouse-click", "--xy", f"{at[0]},{at[1]}") if at else envelope
-        if not click.get("ok"):
-            raise Fail(ad_error(click))
+        focus_by_click(envelope)  # one agent-desktop cannot tell from its neighbours
         envelope = None
+    elif envelope is None and target is not None:
+        focus_by_click({"error": {"code": "NOT_FOUND", "message": "the element has no known position"}})
     if envelope is None:
         if target is None:
             own_window(env)  # no element named: paste at the keyboard focus
@@ -922,7 +1171,10 @@ def cmd_key(env, req):
 
 def cmd_scroll(env, req):
     target = target_of(env, req)
-    if target:
+    if target and target["ad"] == "atspi":
+        centre_of(env, target)  # reads the element again and scrolls it into view
+        envelope, summary = {"ok": True}, f"scroll to {target['shown']}"
+    elif target:
         envelope = ad(env, "scroll-to", target["ad"])
         summary = f"scroll to {target['shown']}"
     else:
@@ -1055,18 +1307,20 @@ EMBEDDED = chr(0xFFFC)  # stands for a child element inside a text
 NO_TEXT_PACKAGES = "python3-gi gir1.2-atspi-2.0"
 
 
-def read_text(env, title):
+def read_text(env, title, document=None):
     """The text of the window with this title as a person reads it, read
     from the accessibility bus itself: agent-desktop reports elements, not
-    the running text of paragraphs. Returns lines, or None where the host
-    lacks the Python bindings for it."""
-    os.environ.update(env)
-    try:
-        import gi
-        gi.require_version("Atspi", "2.0")
-        from gi.repository import Atspi
-    except (ImportError, ValueError):
+    the running text of paragraphs. With a document (of a browser tab, from
+    browser_tabs), the text of that page instead, shown or not. Returns
+    lines, or None where the host lacks the Python bindings for it."""
+    Atspi = atspi(env)
+    if Atspi is None:
         return None
+    if document is not None:
+        # The page of a tab behind is not visible, but is all there.
+        visible = lambda node: True
+    else:
+        visible = lambda node: node.get_state_set().contains(Atspi.StateType.VISIBLE)
 
     def showing(node):
         return node.get_state_set().contains(Atspi.StateType.SHOWING)
@@ -1086,7 +1340,7 @@ def read_text(env, title):
 
     def lines_of(node):
         # Visible, not showing: what is scrolled out of view belongs to the text.
-        if not node.get_state_set().contains(Atspi.StateType.VISIBLE):
+        if not visible(node):
             return []
         role = node.get_role_name()
         text = own_text(node)
@@ -1123,6 +1377,8 @@ def read_text(env, title):
         return None
 
     try:
+        if document is not None:
+            return [line for line in lines_of(document) if line]
         desktop = Atspi.get_desktop(0)
         window = find(desktop, lambda n: n.get_role_name() in ("frame", "dialog", "window")
                       and n.get_name() == title and showing(n), 2)
@@ -1140,6 +1396,12 @@ def cmd_text(env, req):
     window, windows = current_window(env)
     if window is None:
         raise Fail("no window is visible to the accessibility channel; use `look`")
+    if req.get("tab") is not None:
+        tab = pick_tab(env, window, req["tab"])
+        result = {"title": tab["title"], "app": window.get("app_name"), "address": tab["address"]}
+        lines = read_text(env, window.get("title") or "", document=tab["document"]) if tab["document"] else []
+        result.update(text="\n".join(lines or []), lines=len(lines or []))
+        return result
     note_if_not_mine(window, windows)
     title = window.get("title") or ""
     result = {"title": title, "app": window.get("app_name")}
@@ -1163,6 +1425,63 @@ def cmd_text(env, req):
                           f"because the host lacks the packages {NO_TEXT_PACKAGES}")
     result.update(text="\n".join(lines), lines=len(lines))
     return result
+
+
+def window_tabs(env, window):
+    framed = browser_frame(env, window)
+    if framed is None:
+        if (window or {}).get("app_name") in BROWSERS and atspi(env) is None:
+            raise Fail(f"reading tabs needs the packages {NO_TEXT_PACKAGES} on the host")
+        raise Fail("the window in front is not a Firefox window" + see_observe("run `windows`"))
+    return browser_tabs(*framed)
+
+
+def pick_tab(env, window, which):
+    """One tab of the browser window: by its number from 1, or the only one
+    whose title or address contains the text."""
+    tabs = window_tabs(env, window)
+    if isinstance(which, int) or str(which).isdigit():
+        number = int(which)
+        if not 1 <= number <= len(tabs):
+            raise Fail(f"there is no tab {number}: the window has {len(tabs)}")
+        return dict(tabs[number - 1], number=number)
+    low = str(which).lower()
+    found = [(n, t) for n, t in enumerate(tabs, 1)
+             if low in t["title"].lower() or low in (t["address"] or "").lower()]
+    if not found:
+        raise Fail(f"no tab has {json.dumps(which, ensure_ascii=False)} in its title or address"
+                   + see_observe("run `tabs`"))
+    if len(found) > 1:
+        listed = "; ".join(f'{n} {json.dumps(t["title"], ensure_ascii=False)}' for n, t in found[:6])
+        raise Fail(f"{len(found)} tabs match {json.dumps(which, ensure_ascii=False)} ({listed}); give its number")
+    number, tab = found[0]
+    return dict(tab, number=number)
+
+
+def cmd_tabs(env, req):
+    """The tabs of the browser window in front, without switching to any."""
+    window, _ = current_window(env)
+    tabs = window_tabs(env, window)
+    return {"window": window.get("title"),
+            "tabs": [{"number": n, "title": t["title"], "address": t["address"], "selected": t["selected"]}
+                     for n, t in enumerate(tabs, 1)]}
+
+
+def cmd_tab(env, req):
+    """Show one tab of the browser window in front."""
+    window, _ = current_window(env)
+    tab = pick_tab(env, window, req["tab"])
+    if not tab["selected"]:
+        Atspi = atspi(env)
+        try:
+            action = tab["node"].get_action_iface()
+            names = [action.get_action_name(i) for i in range(action.get_n_actions())]
+            done = Atspi.Action.do_action(action, names.index("switch"))
+        except Exception as error:
+            raise Fail(f"cannot switch to tab {tab['number']}: {error}")
+        if not done:
+            raise Fail(f"Firefox did not switch to tab {tab['number']}")
+    return after_action(env, f'tab {tab["number"]} {json.dumps(tab["title"][:40], ensure_ascii=False)}')
 
 
 def cmd_wait(env, req):
@@ -1387,7 +1706,8 @@ def cmd_frame(env, req):
 
 
 # Requests that change what is on the screen, or the refs, take turns.
-ACTING = {"start", "stop", "observe", "click", "type", "key", "scroll", "drag", "launch", "input", "wait", "do"}
+ACTING = {"start", "stop", "observe", "click", "type", "key", "scroll", "drag", "launch", "input", "wait", "do",
+          "tab"}
 
 
 def handle(req):
@@ -1468,7 +1788,7 @@ def run_command(cmd, req):
         return {"windows": [window_info(w) for w in list_windows(env)]}
     table = {"click": cmd_click, "type": cmd_type, "key": cmd_key, "scroll": cmd_scroll,
              "launch": cmd_launch, "drag": cmd_drag, "look": cmd_look, "frame": cmd_frame, "input": cmd_input,
-             "wait": cmd_wait, "do": cmd_do, "text": cmd_text}
+             "wait": cmd_wait, "do": cmd_do, "text": cmd_text, "tabs": cmd_tabs, "tab": cmd_tab}
     if cmd not in table:
         raise Fail(f"unknown command: {cmd}")
     try:

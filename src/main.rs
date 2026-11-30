@@ -112,7 +112,18 @@ enum Cmd {
     },
     /// Print the text of the current window as a person reads it, without
     /// refs: for reading a page. In a browser, only the page
-    Text,
+    Text {
+        /// The page of this Firefox tab instead, without switching to it: its
+        /// number from `tabs`, or text from its title or address
+        #[arg(long)]
+        tab: Option<String>,
+    },
+    /// List the tabs of the Firefox window in front, with their addresses,
+    /// without switching to any
+    Tabs,
+    /// Show a tab of the Firefox window in front: its number from `tabs`,
+    /// or text from its title or address
+    Tab { tab: String },
     /// Take a screenshot and save it locally as PNG
     Look {
         /// Only this region: x,y,width,height in screen pixels
@@ -458,6 +469,9 @@ fn print_text(reply: &Value) {
         reply["title"].as_str().unwrap_or("?"),
         reply["app"].as_str().unwrap_or("?")
     );
+    if let Some(address) = reply["address"].as_str() {
+        println!("address: {address}");
+    }
     if let Some(note) = reply["note"].as_str() {
         println!("({note})");
     }
@@ -466,7 +480,7 @@ fn print_text(reply: &Value) {
 
 /// What the last step of a batch reads, after the batch has run.
 enum Reading {
-    Text,
+    Text(Option<String>),
     Look {
         region: Option<Vec<i64>>,
         scale: f64,
@@ -495,7 +509,9 @@ fn recorded_as(command: &Cmd) -> Option<(&'static str, u64)> {
         Cmd::Status => ("status", 1),
         Cmd::Sessions => ("sessions", 1),
         Cmd::Observe { .. } => ("observe", 1),
-        Cmd::Text => ("text", 1),
+        Cmd::Text { .. } => ("text", 1),
+        Cmd::Tabs => ("tabs", 1),
+        Cmd::Tab { .. } => ("tab", 1),
         Cmd::Look { viewer: false, .. } => ("look", 1),
         Cmd::Click { .. } => ("click", 1),
         Cmd::Drag { .. } => ("drag", 1),
@@ -952,10 +968,29 @@ fn run() -> Result<()> {
             });
         }
         Cmd::Observe { all } => observation(remote.call(json!({"cmd": "observe", "all": all}))?),
-        Cmd::Text => {
-            let reply = remote.call(json!({"cmd": "text"}))?;
+        Cmd::Text { tab } => {
+            let reply = remote.call(json!({"cmd": "text", "tab": tab}))?;
             show(&reply, json_output, print_text);
         }
+        Cmd::Tabs => {
+            let reply = remote.call(json!({"cmd": "tabs"}))?;
+            show(&reply, json_output, |reply| {
+                for tab in reply["tabs"].as_array().into_iter().flatten() {
+                    let mark = if tab["selected"] == json!(true) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    println!(
+                        "{mark}{:>3}  {}  {}",
+                        tab["number"].as_u64().unwrap_or(0),
+                        tab["title"].as_str().unwrap_or(""),
+                        tab["address"].as_str().unwrap_or("(not loaded yet)")
+                    );
+                }
+            });
+        }
+        Cmd::Tab { tab } => observation(remote.call(json!({"cmd": "tab", "tab": tab}))?),
         Cmd::Look {
             region,
             scale,
@@ -994,11 +1029,11 @@ fn run() -> Result<()> {
                     | Cmd::Scroll { .. }
                     | Cmd::Wait { .. }) => requests
                         .push(step_request(command).with_context(|| format!("step {number}"))?),
-                    Cmd::Text | Cmd::Look { viewer: false, .. } if number < count => bail!(
+                    Cmd::Text { .. } | Cmd::Look { viewer: false, .. } if number < count => bail!(
                         "step {number} ({}): text and look can only be the last step",
                         words[0]
                     ),
-                    Cmd::Text => reading = Some(Reading::Text),
+                    Cmd::Text { tab } => reading = Some(Reading::Text(tab)),
                     Cmd::Look {
                         region,
                         scale,
@@ -1053,7 +1088,9 @@ steps, and text or look the last one",
                 print_observation(&reply);
             }
             let read = match reading {
-                Reading::Text => remote.call(json!({"cmd": "text"})).map(|text| (text, None)),
+                Reading::Text(tab) => remote
+                    .call(json!({"cmd": "text", "tab": tab}))
+                    .map(|text| (text, None)),
                 Reading::Look {
                     region,
                     scale,

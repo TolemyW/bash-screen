@@ -35,6 +35,7 @@ The host must already have these packages:
 - Python 3 with Pillow
 - on Ubuntu 22.04 also `xkb-data`, which any host with a desktop has
 - optionally `python3-gi` and `gir1.2-atspi-2.0`, for [reading text](#reading-text)
+  and [Firefox pages and tabs](#firefox)
 
 `init` checks for them and prints the `apt-get install` command an
 administrator should run if any are missing. Everything else (Xvnc, openbox,
@@ -112,6 +113,36 @@ host, `python3-gi` and `gir1.2-atspi-2.0`. `init` works without them and
 names them as optional when they are absent. Without them `text` prints the names of the elements only, says so, and
 leaves out running text such as paragraphs; `wait --text` and `wait --gone`
 then do not see that text either.
+
+`text --tab <tab>` prints the page of another Firefox tab without switching
+to it. The tab is given as for `tab` (see [Firefox](#firefox)).
+
+## Firefox
+
+With `python3-gi` and `gir1.2-atspi-2.0` on the host, Firefox windows are
+read through the accessibility bus directly, page in front only, instead of
+through agent-desktop. agent-desktop walks the pages of all open tabs and stops
+after a few seconds, so with many tabs open it often leaves out the page in
+front and marks the observation `[partial]`.
+
+- `observe` lists the toolbars, the tabs and the page in front, and prints the
+  page's address under the window title:
+
+  ```
+  window: Orders — Mozilla Firefox (firefox-bin)
+  address: https://shop.example.org/orders
+  ```
+
+  After an action, the address line is printed again when it has changed.
+- Elements read this way are acted on by position. One outside the window is
+  scrolled into view first.
+- `bash-screen tabs` lists the tabs of the Firefox window in front: number,
+  title and address, with `*` at the one shown. A tab Firefox has not loaded
+  yet has no address.
+- `bash-screen tab <tab>` shows a tab, by its number or by text that only its
+  title or address contains, and prints what changed like an action does.
+- Without the two packages, Firefox is read through agent-desktop like any app,
+  and `tabs`, `tab` and `text --tab` fail and name the packages.
 
 ## Waiting and batches
 

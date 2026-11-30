@@ -105,6 +105,10 @@ person has the HTML viewer open. The viewer displays a remote screen image.
   to tell which one it is.
 - Check the values once, before submitting, and the confirmation or error
   once, after it. Steps in between need no extra reading.
+- Firefox tabs: `tabs` lists them with their addresses, `text --tab 3` reads
+  one without switching to it, `tab 3` (or `tab github.com`) shows it. Do not
+  step through tabs with keys to find or read one. `observe` prints the
+  address of the page under the window title.
 - Use `look` for a requested visual check or a specific question these
   commands cannot answer, such as which control an overlay covers. Limit
   it to the relevant region when its bounds are known. Resume using refs
