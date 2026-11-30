@@ -39,6 +39,7 @@ SESSION_SH = os.path.join(BASE, "session.sh")
 SESSIONS = os.path.join(BASE, "sessions")
 DEFAULT_SESSION = "main"
 SETTLE_SECONDS = 0.4
+KEY_GAP_SECONDS = 0.15
 
 # Set by use_session() for the session a request names.
 SESSION = SDIR = RUN = ENVFILE = EVENTS = REFDIR = AGENTS = FF_PROFILE = None
@@ -1131,6 +1132,7 @@ def cmd_click(env, req):
 
 def cmd_type(env, req):
     text = req["text"]
+    replace = bool(req.get("replace"))
     target = target_of(env, req)
     shown_target = target["shown"] if target else ""
 
@@ -1141,9 +1143,9 @@ def cmd_type(env, req):
             raise Fail(ad_error(click))
 
     # agent-desktop types into an element it can find again by itself; an
-    # element read through AT-SPI is clicked to take the keyboard focus, and
-    # the text pasted there.
-    by_agent_desktop = target is not None and target["ad"] != "atspi"
+    # element read through AT-SPI, or one to be emptied first, is clicked
+    # to take the keyboard focus, and the text pasted there.
+    by_agent_desktop = target is not None and target["ad"] != "atspi" and not replace
     envelope = ad(env, "--headed", "type", target["ad"], text) if by_agent_desktop else None
     if envelope is not None and not envelope.get("ok"):
         if envelope.get("error", {}).get("code") != "AMBIGUOUS_TARGET":
@@ -1155,14 +1157,22 @@ def cmd_type(env, req):
     if envelope is None:
         if target is None:
             own_window(env)  # no element named: paste at the keyboard focus
+        if replace:
+            select = ad(env, "press", "ctrl+a")
+            if not select.get("ok"):
+                raise Fail(ad_error(select))
         paste(env, text)
     shown = text if len(text) <= 40 else text[:37] + "..."
-    return after_action(env, f"type {shown_target} {json.dumps(shown, ensure_ascii=False)}".replace("  ", " "))
+    verb = "replace with" if replace else "type"
+    return after_action(env, f"{verb} {shown_target} {json.dumps(shown, ensure_ascii=False)}".replace("  ", " "))
 
 
 def cmd_key(env, req):
     own_window(env)
-    for combo in req["keys"]:
+    for index, combo in enumerate(req["keys"]):
+        if index:
+            # Apps can drop or reorder presses that come too close together.
+            time.sleep(KEY_GAP_SECONDS)
         envelope = ad(env, "press", combo)
         if not envelope.get("ok"):
             raise Fail(f"{combo}: {ad_error(envelope)}")

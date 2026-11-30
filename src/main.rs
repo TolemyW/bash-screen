@@ -170,6 +170,9 @@ enum Cmd {
         /// The element with this name instead of a ref; it must be the only one
         #[arg(long)]
         name: Option<String>,
+        /// Replace what the field holds instead of adding to it
+        #[arg(long)]
+        replace: bool,
         text: String,
     },
     /// Press key combos in order, for example: ctrl+l  return  down
@@ -693,8 +696,13 @@ fn step_request(command: Cmd) -> Result<Value> {
             let to = parse_numbers(&to, 2, "the end position")?;
             json!({"cmd": "drag", "from": from, "to": to})
         }
-        Cmd::Type { target, name, text } => {
-            let mut request = json!({"cmd": "type", "text": text});
+        Cmd::Type {
+            target,
+            name,
+            replace,
+            text,
+        } => {
+            let mut request = json!({"cmd": "type", "text": text, "replace": replace});
             if let Some(target) = target {
                 request["ref"] = json!(target);
             }

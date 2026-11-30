@@ -105,6 +105,7 @@ person has the HTML viewer open. The viewer displays a remote screen image.
   to tell which one it is.
 - Check the values once, before submitting, and the confirmation or error
   once, after it. Steps in between need no extra reading.
+- A field that is already filled in: `type --ref e7 --replace "new value"`.
 - Firefox tabs: `tabs` lists them with their addresses, `text --tab 3` reads
   one without switching to it, `tab 3` (or `tab github.com`) shows it. Do not
   step through tabs with keys to find or read one. `observe` prints the

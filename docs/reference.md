@@ -144,6 +144,14 @@ front and marks the observation `[partial]`.
 - Without the two packages, Firefox is read through agent-desktop like any app,
   and `tabs`, `tab` and `text --tab` fail and name the packages.
 
+## Typing
+
+`type` with `--ref` or `--name` types into that element; without one it
+pastes at the keyboard focus. `--replace` selects what the element holds and
+types over it, for a field that is already filled in. `key` with several
+combos presses them a moment apart, since apps can drop presses that come too
+close together.
+
 ## Waiting and batches
 
 `bash-screen wait` returns an observation once its conditions hold:

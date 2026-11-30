@@ -66,7 +66,7 @@ bash-screen launch -- firefox https://example.org
 bash-screen observe            # elements of the current window, each with a ref
 bash-screen click e12          # a ref, or a screen position such as 640,400
 bash-screen click --name Save  # or the one element with that name
-bash-screen type --ref e7 hello
+bash-screen type --ref e7 hello # --replace to empty the field first
 bash-screen key ctrl+l
 bash-screen scroll --ref e40
 bash-screen drag 200,300 600,300
