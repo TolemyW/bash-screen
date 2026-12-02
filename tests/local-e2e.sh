@@ -37,6 +37,26 @@ echo "== screenshot of each"
 BASH_SCREEN_SESSION=second "$bs" look --scale 0.25 -o "$work/two.png"
 test -s "$work/one.png" && test -s "$work/two.png"
 
+echo "== screenshots of one session taken at the same time"
+# Straight to the remote helper, without SSH in between, so that the
+# requests really overlap.
+for worker in 1 2 3 4 5 6 7 8 9 10; do
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    echo '{"cmd":"look","scale":0.25}' | python3 "$dir/bs_remote.py"
+    echo
+  done >"$work/same-$worker.json" &
+done
+wait
+if grep -h '"ok": *false' "$work"/same-*.json >&2; then
+  echo "screenshots taken at the same time must not fail" >&2
+  exit 1
+fi
+[ "$(cat "$work"/same-*.json | grep -c '"ok": *true')" = 100 ]
+if ls "$dir"/run/shot-* >/dev/null 2>&1; then
+  echo "a screenshot file was left behind" >&2
+  exit 1
+fi
+
 echo "== waiting, alone and as steps of a batch"
 "$bs" wait --timeout 10
 "$bs" --json do wait then wait --stable --timeout 10 | tee "$work/do.json"

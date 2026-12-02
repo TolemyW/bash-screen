@@ -910,14 +910,20 @@ def own_window(env):
 # --- pixels ------------------------------------------------------------------
 
 def screenshot_png(env):
-    path = os.path.join(RUN, "shot.png")
-    if os.path.exists(path):
-        os.remove(path)
-    envelope = ad(env, "screenshot", path)
-    if not envelope.get("ok"):
-        raise Fail("screenshot failed: " + ad_error(envelope))
-    with open(path, "rb") as f:
-        return f.read()
+    # Reading a picture needs no turn, so several requests may take one at
+    # the same time: each writes its own file.
+    path = os.path.join(RUN, f"shot-{os.getpid()}-{os.urandom(4).hex()}.png")
+    try:
+        envelope = ad(env, "screenshot", path)
+        if not envelope.get("ok"):
+            raise Fail("screenshot failed: " + ad_error(envelope))
+        with open(path, "rb") as f:
+            return f.read()
+    finally:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
 
 
 def load_image(png_bytes):
