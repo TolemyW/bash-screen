@@ -19,7 +19,7 @@ if [ -n "${BASH_SCREEN_TEST_PACKAGES:-}" ]; then
   cp "$BASH_SCREEN_TEST_PACKAGES"/*.deb "$dir/pkg/"
 fi
 
-bash "$dir/setup.sh"
+bash "$dir/setup.sh" rust
 
 call() { # request JSON -> response JSON; fails unless the response says ok
   local reply

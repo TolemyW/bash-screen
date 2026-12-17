@@ -6,10 +6,8 @@ Material to look up. For a first run, see the [README](../README.md).
 
 - The agent calls the `bash-screen` CLI. Each call is one SSH round trip to a
   helper on the remote host; one SSH connection is reused across calls.
-- The helper, `bs-helper`, is a program of its own, built for Linux on x86_64
-  and arm64 and published with each release. The CLI downloads the one for
-  the host's processor once, checks it against the release's checksums, and
-  copies it over SSH, so the host itself needs no access to GitHub.
+- The helper is `bs_remote.py`, run by the host's Python. A second one, written
+  in Rust, can be [chosen instead](#the-rust-helper).
 - The remote host runs an isolated GUI session: an Xvnc virtual display, the
   openbox window manager, and a private session bus. Nothing listens on a
   network port.
@@ -36,15 +34,17 @@ do not work, because agent-desktop needs glibc 2.35.
 The host must already have these packages:
 
 - `dbus`, `at-spi2-core`, `x11-xkb-utils`
+- Python 3 with Pillow
 - `curl` or `wget`, to download agent-desktop
 - on Ubuntu 22.04 also `xkb-data`, which any host with a desktop has
+- optionally `python3-gi` and `gir1.2-atspi-2.0`, for [reading text](#reading-text)
+  and [Firefox pages and tabs](#firefox)
 
 `init` checks for them and prints the `apt-get install` command an
 administrator should run if any are missing. Everything else (Xvnc, openbox,
 agent-desktop and the helper) is put into the remote directory without root.
-The host needs no Python.
 
-The three packages cannot be put there instead: the accessibility bus launcher
+The first three packages cannot be put there instead: the accessibility bus launcher
 starts `/usr/bin/dbus-daemon`, and the X server runs `/usr/bin/xkbcomp`, at
 paths that cannot be changed.
 
@@ -68,6 +68,13 @@ headings.
   takes over the ref of the one before, and the last ref is reported gone.
 - An element whose name changes, such as a button going from `Save` to
   `Saving…`, counts as one gone and one new.
+- Refs are kept per window, and numbered across the session, so refs of two
+  windows never look alike. Going back to a window that was observed before
+  keeps the refs it had then. The refs of a window go when it closes.
+- A ref can be used while its window is behind another one: an action by
+  ref first brings that window forward. If the window now shows another page
+  or tab than when the ref was seen, the action fails with `e12 is not on the
+  page in front` instead of acting on whatever is there.
 
 After an action, a `wait` or a `do`, the reply says what changed since the
 observation before:
@@ -80,9 +87,9 @@ window: Orders — Mozilla Firefox (firefox-bin)
 - [e27] button "Delete"
 ```
 
-- The whole list is printed instead when the current window is another one,
-  when the observation before was made with `--all`, or when more than half
-  of the elements (and more than 12) changed.
+- The whole list is printed instead when the window was not observed
+  before, when the observation before was made with `--all`, or when more
+  than half of the elements (and more than 12) changed.
 - `observe` always prints the whole list.
 - With `--json`, `text` is always the whole list and `brief`, when present,
   is the report of changes.
@@ -108,10 +115,49 @@ browser it prints only the page, not the toolbars.
 - Parts that are not showing, such as other tabs, are left out. Text that is
   only scrolled out of view is included.
 
-This reads the accessibility bus directly. When the bus cannot be read,
-`text` prints the names of the elements only, says so, and leaves out running
-text such as paragraphs; `wait --text` and `wait --gone` then do not see that
-text either.
+This reads the accessibility bus directly and needs two more packages on the
+host, `python3-gi` and `gir1.2-atspi-2.0`. `init` works without them and
+names them as optional when they are absent. Without them `text` prints the names of the elements only, says so, and
+leaves out running text such as paragraphs; `wait --text` and `wait --gone`
+then do not see that text either.
+
+`text --tab <tab>` prints the page of another Firefox tab without switching
+to it. The tab is given as for `tab` (see [Firefox](#firefox)).
+
+## Firefox
+
+With `python3-gi` and `gir1.2-atspi-2.0` on the host, Firefox windows are
+read through the accessibility bus directly, page in front only, instead of
+through agent-desktop. agent-desktop walks the pages of all open tabs and stops
+after a few seconds, so with many tabs open it often leaves out the page in
+front and marks the observation `[partial]`.
+
+- `observe` lists the toolbars, the tabs and the page in front, and prints the
+  page's address under the window title:
+
+  ```
+  window: Orders — Mozilla Firefox (firefox-bin)
+  address: https://shop.example.org/orders
+  ```
+
+  After an action, the address line is printed again when it has changed.
+- Elements read this way are acted on by position. One outside the window is
+  scrolled into view first.
+- `bash-screen tabs` lists the tabs of the Firefox window in front: number,
+  title and address, with `*` at the one shown. A tab Firefox has not loaded
+  yet has no address.
+- `bash-screen tab <tab>` shows a tab, by its number or by text that only its
+  title or address contains, and prints what changed like an action does.
+- Without the two packages, Firefox is read through agent-desktop like any app,
+  and `tabs`, `tab` and `text --tab` fail and name the packages.
+
+## Typing
+
+`type` with `--ref` or `--name` types into that element; without one it
+pastes at the keyboard focus. `--replace` selects what the element holds and
+types over it, for a field that is already filled in. `key` with several
+combos presses them a moment apart, since apps can drop presses that come too
+close together.
 
 ## Waiting and batches
 
@@ -138,24 +184,114 @@ text either.
   stops moving, such as one with a blinking caret or a clock, never becomes
   stable.
 
-`bash-screen do` sends several steps as one request and observes once at the
-end:
+`bash-screen do` sends several actions as one request and observes once at
+the end:
 
 ```sh
 bash-screen do click e7 then type "Ada" then key tab return then wait --text Saved
 ```
 
 - The steps are `click`, `type`, `key`, `scroll`, `drag` and `wait`, with
-  their usual arguments. Other commands are rejected before anything is sent.
+  their usual arguments. The last step can also be `text` or `look`, with
+  their usual arguments: it reads the window in a second request once the
+  other steps have run, and its output follows the observation. Other
+  commands, and arguments that cannot be used, are rejected before anything
+  is sent.
 - Steps are separated by the word `then` on its own. The single word `then`
   can therefore not be typed in a batch; text that only contains it can.
 - Nothing is observed between the steps, so refs mean what they meant in the
   observation made before the batch, for every step. A ref to an element
   that has since disappeared fails.
 - A failing step ends the batch. The error names the step and says how many
-  were done before it; nothing is undone.
-- With `--json`, the reply has `steps`, the number of steps that ran. The
-  reply of `wait` has `waited`, in seconds.
+  were done before it; nothing is undone. What changed in the window follows
+  the error, so no `observe` is needed to see what the steps before it did.
+  When the step failed because the app did not answer, the window is not
+  read again, since that would wait as long.
+- When the actions all ran but the last `text` or `look` fails, the
+  observation is printed and the error says that every step was done.
+- With `--json`, the reply has `steps`, the number of actions that ran;
+  after a failure, the number done before the failing one, with `ok` false
+  and `error`. The reading of a last `text` or `look` step is under `then`;
+  if it failed, `then` has `ok` false and `error`. The reply of `wait` has
+  `waited`, in seconds.
+
+```sh
+bash-screen do type --ref e7 "ada@example.org" then click --name Save then wait --text Saved then text
+```
+
+## Where the time goes
+
+`bash-screen stats` sums up the recent calls to a session: how many there
+were, how long they took inside bash-screen, and how much time passed
+between them, which is time spent in the agent and the tools that run it.
+It covers the latest stretch of calls without a pause of 10 minutes, or the
+last minutes given with `--since <minutes>`.
+
+```text
+31 calls to my-host over 6m 40s, the last 2m 5s ago
+  in bash-screen  24.1s, 0.8s a call
+  between calls   6m 16s, 12.5s on average, the longest 48.0s
+  failed          3
+  commands        observe 9, click 8, text 6, do 4 (15 steps), look 3, launch 1
+```
+
+- Each call is recorded on this machine, in
+  `~/.local/state/bash-screen/calls.jsonl`: the session, the command, when
+  it started, how long it took, how many steps a batch had, and whether it
+  worked. What was typed is not recorded. Past 1 MB the file moves aside to
+  `calls.jsonl.1`, replacing the one before.
+- Calls from a viewer, such as the preview, are not recorded, and neither are
+  `init` and `setup`.
+- When several agents use one session, their calls are counted together and
+  the time between calls means less.
+
+## Sharing a session
+
+Several agents, and a person at a viewer, can use one session. Each request
+says who sends it: `BASH_SCREEN_AGENT` when it is set, otherwise the program
+that runs `bash-screen`, found above the shells that pass the command on,
+such as `claude-4242`. A person's input from a viewer is shown as `person`.
+
+- **Turns.** Requests that act or observe take turns; reading with `text`,
+  `look` and `windows` does not wait. `wait` lets others act between its
+  checks. A request that waits longer than 15 seconds for its turn fails with
+  who holds it: `the session is busy: agent-a has been running launch for
+  16 s`.
+- **Your window.** The window a caller observed last is its own. `key`, and
+  `type` without a ref, bring it forward first when another window has come
+  in front, and say so: `(brought the window "Orders — Mozilla Firefox"
+  forward)`. `wait` checks its own window, wherever it is. `observe` and
+  `text` read the window in front, and say when that is not the caller's.
+  Within one `do`, only the first step does this: after a step has acted, the
+  focus is where that step left it.
+- **What others did.** A reply ends with what others did on the session since
+  the caller's last command:
+
+  ```
+  others on this session since your last command:
+    agent-b: click e41 at 300,212
+    person: type "hello"
+  ```
+
+  With `--json` the reply has `others`, and `notes` for lines such as the one
+  above about a window brought forward.
+- **The clipboard.** A paste puts back what the clipboard held before, once
+  the request is done.
+- **The board.** `bash-screen board` shows, for each session of the host,
+  everyone seen in the last hour: the window they work in, what they did
+  last and when, what they wait for, and their task. `bash-screen task
+  "<what you are doing>"` sets the one-line task; `task --done` clears it.
+  Viewers that show the screen are listed as watching. Task lines are stored
+  on the host and shown to everyone, so keep account names and secrets out
+  of them.
+
+```sh
+BASH_SCREEN_AGENT=agent-a bash-screen task filling the signup form
+bash-screen board
+```
+
+Work that can run side by side still goes best in separate sessions: they do
+not share focus, windows or turns.
 
 ## Input from a viewer
 
@@ -187,8 +323,14 @@ A viewer takes its pictures with `bash-screen look --viewer`, which differs
 from a plain `look` in three ways:
 
 - With `--json`, the reply also has `events`, the last 60 entries of the
-  action log (each with `seq`, `ok` and `what`), and the `host` and `session`
-  the picture is of.
+  action log (each with `seq`, `ok`, `what` and `who`), and the `host` and
+  `session` the picture is of. It also has `agents`, everyone seen on the
+  session in the last hour as on the `board` (each with `agent`, `ago` in
+  seconds, `task`, `waiting`, `did`, `title`, `viewer`, and `last`, its
+  latest action among the last 300 in the log, with `what`, `ok` and `ago`,
+  or null). While someone acts, `turn` says who, with `agent`, `what` (the
+  command) and `for` (seconds so far), and `busy` says the same in words;
+  otherwise both are null.
 - It records that a viewer of that session is open. For ten seconds after,
   commands in the Herdr app do not open a pane for that session.
 - It does not open the preview pane.
@@ -298,11 +440,33 @@ remote_dir = "~/tools/bash-screen"
 | `BASH_SCREEN_CONFIG` | Use this config file |
 | `BASH_SCREEN_HOST` | Host to act on, as `--host` |
 | `BASH_SCREEN_SESSION` | Session to act on, as `--session` |
+| `BASH_SCREEN_AGENT` | The name this caller is known by to others on the session |
 | `BASH_SCREEN_NO_PREVIEW` | Do not open the preview pane |
 | `BASH_SCREEN_BUILD_FROM_SOURCE` | Build from source at install time instead of downloading a binary |
 | `BASH_SCREEN_DEBUG` | Make the preview log the timing of each redraw to `~/.local/state/bash-screen/preview-timing.log` |
-| `BASH_SCREEN_HELPER_FILE` | Copy this file to the host as the helper instead of the released one; for a helper built from a checkout |
-| `BASH_SCREEN_HELPER` | `python` runs the earlier helper, `bs_remote.py`, instead; it needs Python 3 with Pillow on the host, and `python3-gi` and `gir1.2-atspi-2.0` for reading text |
+| `BASH_SCREEN_HELPER` | `rust` runs [the Rust helper](#the-rust-helper) on the host instead of `bs_remote.py` |
+| `BASH_SCREEN_HELPER_FILE` | Copy this file to the host as the Rust helper instead of the released one; for a helper built from a checkout |
+
+## The Rust helper
+
+With `BASH_SCREEN_HELPER=rust`, requests are answered by `bs-helper`, a program
+of its own built for Linux on x86_64 and arm64. The host then needs no Python,
+Pillow or `python3-gi`. Set the variable for `init` too, so that it checks for
+the right packages.
+
+The CLI downloads the program for the host's processor from the release of its
+own version, checks it against the release's checksums, and copies it over SSH,
+so the host itself needs no access to GitHub. Where the release has none, build
+it from a checkout and name it in `BASH_SCREEN_HELPER_FILE`.
+
+It does less than `bs_remote.py`:
+
+- It does not tell agents that share a session about each other, and does not
+  keep their actions apart.
+- It has no `tabs` and `tab`, ignores `text --tab`, and reads Firefox through
+  agent-desktop like any app.
+- It ignores `type --replace`: the text is added to what the field holds.
+- Screenshots of one session taken at the same time can fail.
 
 ## Known limits
 
@@ -311,6 +475,10 @@ remote_dir = "~/tools/bash-screen"
   has been tried, and Chrome itself has not.
 - When a dialog covers a page, `observe` still lists the covered elements,
   ahead of the dialog's own.
+- An action by ref brings its window forward, but a smaller window kept on
+  top of it, or a dialog drawn inside the page, can still take the click.
+- Callers are told apart by name only. Two agents started from the same
+  program process, or both given one `BASH_SCREEN_AGENT`, count as one.
 - A dropped connection is not resumed, and a repeated request is not
   recognised as a repeat.
 - A session shares the remote user's home directory; only the display and the

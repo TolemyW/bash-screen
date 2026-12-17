@@ -6,7 +6,12 @@
 #
 # Safe to run again: finished steps are skipped. Things that only an
 # administrator can install are reported, with the command to run.
+#
+# Usage: setup.sh [python|rust], the helper that will run here. Only
+# bs_remote.py, the default, needs Python.
 set -u
+
+HELPER="${1:-python}"
 
 BASE="$(cd "$(dirname "$0")" && pwd)"
 AD_VERSION="1.2.0"
@@ -34,6 +39,18 @@ if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
   say "  ok       curl or wget"
 else
   say "  MISSING  curl or wget"; needs_admin+=(curl)
+fi
+# Wanted for reading text and Firefox pages, and never a reason for setup to fail.
+optional=()
+if [ "$HELPER" = python ]; then
+  check python3 python3
+  if python3 -c 'import PIL' >/dev/null 2>&1; then say "  ok       python Pillow"; else say "  MISSING  python Pillow"; needs_admin+=(python3-pil); fi
+  if python3 -c 'import gi; gi.require_version("Atspi", "2.0"); from gi.repository import Atspi' >/dev/null 2>&1; then
+    say "  ok       python Atspi bindings"
+  else
+    say "  absent   python Atspi bindings (optional, for reading page text)"
+    optional+=(python3-gi gir1.2-atspi-2.0)
+  fi
 fi
 
 # Downloads `url` to `file`.
@@ -166,6 +183,9 @@ install_agent_desktop() {
   unpacked="$(mktemp -d)"
   dest="$BASE/ad/node_modules/agent-desktop/bin"
   mkdir -p "$dest" "$BASE/ad/node_modules/.bin"
+  # agent-desktop refuses a clipboard helper in a directory others can write
+  # to, which a umask of 002 (common on Ubuntu) would give.
+  chmod go-w "$dest"
   tar -xzf "$tgz" -C "$unpacked" "package/bin/agent-desktop-linux-$arch" \
       "package/bin/agent-desktop-linux-clipboard-owner-linux-$arch" || { rm -rf "$unpacked"; return 1; }
   for name in agent-desktop agent-desktop-linux-clipboard-owner; do
@@ -184,6 +204,9 @@ step "Installing agent-desktop $AD_VERSION into $BASE/ad"
 AD="$BASE/ad/node_modules/.bin/agent-desktop"
 have="$("$AD" version 2>/dev/null | sed -n 's/.*"version":"\([0-9.]*\)"}}.*/\1/p')"
 if [ "$have" = "$AD_VERSION" ]; then
+  # Installs made under a umask of 002 left this directory group-writable,
+  # which stops pasting; take that away.
+  chmod go-w "$BASE/ad/node_modules/agent-desktop/bin" 2>/dev/null || true
   say "  ok       agent-desktop $have"
 else
   # The package carries a ready-made program for each system; take ours out
@@ -202,6 +225,11 @@ step "Result"
 if [ "${#needs_admin[@]}" -gt 0 ]; then
   say "An administrator needs to install these packages:"
   say "  sudo apt-get install ${needs_admin[*]}"
+fi
+if [ "${#optional[@]}" -gt 0 ]; then
+  say "Optional: \`bash-screen text\` and \`wait --text\` see the running text of a page,"
+  say "such as paragraphs, only with these packages:"
+  say "  sudo apt-get install ${optional[*]}"
 fi
 for problem in ${problems[@]+"${problems[@]}"}; do
   say "Problem: $problem"

@@ -27,11 +27,11 @@ enum Helper {
     Native,
 }
 
-/// The helper chosen with BASH_SCREEN_HELPER (`python` or `rust`).
+/// The helper in use: `bs_remote.py`, unless BASH_SCREEN_HELPER is `rust`.
 fn helper() -> Helper {
     match std::env::var("BASH_SCREEN_HELPER").as_deref() {
-        Ok("python") => Helper::Python,
-        _ => Helper::Native,
+        Ok("rust") => Helper::Native,
+        _ => Helper::Python,
     }
 }
 
@@ -156,8 +156,13 @@ impl Remote {
     /// Install the remote tools, showing the progress of the installer as it runs.
     pub fn setup(&self) -> Result<bool> {
         self.deploy()?;
+        // The two helpers need different packages on the host.
+        let needs = match helper() {
+            Helper::Python => "python",
+            Helper::Native => "rust",
+        };
         let status = self
-            .shell(&format!("bash {}/setup.sh", self.target.remote_dir))?
+            .shell(&format!("bash {}/setup.sh {needs}", self.target.remote_dir))?
             .stdin(Stdio::null())
             .status()
             .context("cannot run the command on the host")?;
@@ -171,6 +176,7 @@ impl Remote {
         }
         request["geometry"] = Value::String(self.target.geometry.clone());
         request["session"] = Value::String(self.target.session.clone());
+        request["agent"] = Value::String(crate::caller::name().to_string());
         let dir = &self.target.remote_dir;
         let command = match helper() {
             Helper::Python => format!("python3 {dir}/bs_remote.py"),
@@ -189,12 +195,26 @@ impl Remote {
                 }
             )
         })?;
+        crate::caller::heard(&response);
         if response["ok"].as_bool() != Some(true) {
-            bail!("{}", response["error"].as_str().unwrap_or("remote error"));
+            return Err(HelperError(response).into());
         }
         Ok(response)
     }
 }
+
+/// The helper answered, and said the request failed. The reply can hold more
+/// than the message, such as where things stand after a failed batch.
+#[derive(Debug)]
+pub struct HelperError(pub Value);
+
+impl std::fmt::Display for HelperError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0["error"].as_str().unwrap_or("remote error"))
+    }
+}
+
+impl std::error::Error for HelperError {}
 
 /// What tells one native helper from another: its file when given by
 /// BASH_SCREEN_HELPER_FILE, else this version.

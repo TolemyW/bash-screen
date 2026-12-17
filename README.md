@@ -66,21 +66,26 @@ bash-screen launch -- firefox https://example.org
 bash-screen observe            # elements of the current window, each with a ref
 bash-screen click e12          # a ref, or a screen position such as 640,400
 bash-screen click --name Save  # or the one element with that name
-bash-screen type --ref e7 hello
+bash-screen type --ref e7 hello # --replace to empty the field first
 bash-screen key ctrl+l
 bash-screen scroll --ref e40
 bash-screen drag 200,300 600,300
-bash-screen text               # the text of the page
+bash-screen text               # the text of the page; --tab 3 for a Firefox tab behind
+bash-screen tabs               # the Firefox tabs and their addresses
+bash-screen tab 3              # show a tab, by number or by text from its title or address
 bash-screen look               # screenshot saved locally as PNG
 bash-screen wait --text Saved  # until an element contains the text; also --gone, --title
+bash-screen stats              # where the time of the recent calls went
+bash-screen board              # who works on the host's sessions, and on what
+bash-screen task filling the signup form   # tell the others what you are doing
 bash-screen stop
 ```
 
 Several steps can go in one command, which saves a round trip and an
-observation for each:
+observation for each. The last step can read the result:
 
 ```sh
-bash-screen do click e7 then type "Ada" then key tab return then wait --text Saved
+bash-screen do click e7 then type "Ada" then key tab return then wait --text Saved then text
 ```
 
 - Every action prints what it changed in the window, or the whole list of
@@ -91,8 +96,9 @@ bash-screen do click e7 then type "Ada" then key tab return then wait --text Sav
 - `wait` without a condition waits until the screen stops changing. It fails
   after `--timeout` seconds (15 by default).
 - In `do`, the steps are `click`, `type`, `key`, `scroll`, `drag` and `wait`,
-  separated by the word `then`. Their refs are the ones you saw before the
-  command. If a step fails, the ones after it are not run.
+  separated by the word `then`, and the last one can be `text` or `look`.
+  Their refs are the ones you saw before the command. If a step fails, the
+  ones after it are not run, and the error comes with the window as it is.
 - `--json` on any command gives the reply as one line of JSON. For `look` the
   JSON names the saved file.
 - If an app misbehaves when its elements are read, start it with
@@ -206,6 +212,10 @@ bash-screen --session research stop
 
 - `BASH_SCREEN_HOST` and `BASH_SCREEN_SESSION` select the same things for a
   whole shell, which is the easy way to give each agent its own session.
+- Agents can also share one session. They take turns, an action by ref first
+  brings its window forward, and each reply says what the others did since.
+  `bash-screen board` shows who works where; see
+  [sharing a session](docs/reference.md#sharing-a-session).
 - The host `local` is this machine, reached without SSH.
 - Stopping a session keeps its browser profile; `stop --forget` deletes it.
 
