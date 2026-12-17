@@ -21,6 +21,7 @@ const SWAP_MS = 500; // measured: the app shows a saved picture 0.2 to 0.45 s la
 // How long the mark of a press stays after its outcome is known.
 const MARK_MS = 900;
 const WHEEL_STEP = 40; // pixels of wheel travel for one notch on the remote side
+const TYPED_AT_ONCE = 200; // characters the CLI takes in one typed action
 // The recent actions, the agent's and the person's, are listed in whatever room
 // the picture leaves: under it, or beside it when the pane is wider than the picture.
 const LOG_LINE = 18;
@@ -83,6 +84,7 @@ export default class Screen extends View {
     this.note = ""; // what the last action did
     this.queue = []; // actions waiting to be sent, in order
     this.sending = false;
+    this.pastes = false; // true once the CLI turned out to be one that cannot type key by key
     this.wheel = 0;
     this.burst = 0; // extra looks still owed after an action
     this.starting = false;
@@ -269,18 +271,27 @@ export default class Screen extends View {
   // call is on its way goes out together in the next.
   send(action, cx) {
     const last = this.queue[this.queue.length - 1];
-    if (last && last.kind === "text" && action.kind === "text") last.text += action.text;
+    if (last && last.kind === "type" && action.kind === "type"
+      && last.text.length + action.text.length <= TYPED_AT_ONCE) last.text += action.text;
     else if (last && last.kind === "wheel" && action.kind === "wheel") last.dy += action.dy;
     else this.queue.push(action);
     if (this.sending) return;
     this.sending = true;
     cx.spawn(async (cx) => {
       while (this.queue.length) {
-        const batch = this.queue.splice(0).flatMap(dashesAsKeys);
+        let batch = this.queue.splice(0);
+        if (this.pastes) batch = batch.flatMap(asPaste);
         const what = batch.map(describe).join(", ");
         let ok = false;
         try {
-          const r = await this.cli(["--json", "input", JSON.stringify(batch)], { timeout: 30000 });
+          let r = await this.cli(["--json", "input", JSON.stringify(batch)], { timeout: 30000 });
+          if (r.code !== 0 && !this.pastes && `${r.stdout}${r.stderr}`.includes("unknown input: type")) {
+            // An older bash-screen cannot press typed text key by key: paste it from now on.
+            // The actions before the first typed one are done already.
+            this.pastes = true;
+            const rest = batch.slice(batch.findIndex((a) => a.kind === "type")).flatMap(asPaste);
+            r = await this.cli(["--json", "input", JSON.stringify(rest)], { timeout: 30000 });
+          }
           ok = r.code === 0;
         } catch (_e) {
           ok = false;
@@ -323,7 +334,8 @@ export default class Screen extends View {
     }
     const name = NAMED[event.key];
     if (!name && !m.control && !m.alt && event.key_char) {
-      this.send({ kind: "text", text: event.key_char }, cx);
+      // Pressed key by key on the remote screen, as a keyboard would: some fields refuse pasted text.
+      this.send({ kind: "type", text: event.key_char }, cx);
       return;
     }
     const base = name ?? (event.key === "space" ? "space" : event.key.length === 1 ? event.key : null);
@@ -584,10 +596,11 @@ export default class Screen extends View {
   }
 }
 
-// Text is pasted remotely by a tool that reads a leading dash as a flag, so
-// leading dashes go as key presses and the rest as text.
-function dashesAsKeys(action) {
-  if (action.kind !== "text" || !action.text.startsWith("-")) return [action];
+// For a bash-screen that only pastes: typed text as pasted text. That version
+// pastes with a tool that reads a leading dash as a flag, so leading dashes go
+// as key presses.
+function asPaste(action) {
+  if (action.kind !== "type") return [action];
   const rest = action.text.replace(/^-+/, "");
   const keys = Array(action.text.length - rest.length).fill({ kind: "key", key: "minus" });
   return rest ? [...keys, { kind: "text", text: rest }] : keys;
@@ -595,7 +608,7 @@ function dashesAsKeys(action) {
 
 function describe(action) {
   if (action.kind === "click") return `click ${action.x},${action.y}`;
-  if (action.kind === "text") return `type ${action.text.length} chars`;
+  if (action.kind === "type" || action.kind === "text") return `type ${action.text.length} chars`;
   if (action.kind === "key") return `key ${action.key}`;
   return `scroll ${action.dy}`;
 }

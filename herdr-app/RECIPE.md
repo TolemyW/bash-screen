@@ -57,7 +57,7 @@ A pane that shows the screen of a remote Linux machine, the one a coding agent i
 - `mv` into place, never write the PNG in place: the app may read a half-written file.
 - Without the screenshot comparison the whole window redraws every 1.5 s. A page with a blinking caret or a clock still changes every time.
 - Use `bash-screen input`, not `click`, `type` and `key`: those read the whole window back after each action and take three times as long. `look --viewer` needs bash-screen 0.5.2 or later; with an older one the pane shows the CLI's complaint about the flag.
-- Text starting with `-` fails remotely, so leading dashes are sent as `minus` key presses and the rest as text.
+- Send typed characters as `type` actions, at most 200 characters in one: they are pressed key by key remotely, as a keyboard does, and some fields refuse text that is pasted. A bash-screen before the `type` action answers `unknown input: type`; from then on send them as `text`, which that version pastes, with leading dashes as `minus` key presses because its paste fails on text that starts with `-`. The actions before the first `type` of the failed batch are already done.
 - The tunnel's process id is kept in `localStorage`, and checked with `kill -0` on start: a reload of the mod must not lose a running tunnel, nor show one that has died.
 - Each batch is one SSH round trip, around half a second, and the picture follows about a second later: fine for helping out, too slow for working in; that is what the `VNC` button is for. Text composed with an input method does not arrive; only plain key presses do.
 - `exec`, and so the screenshot, also runs during `herdr-app check`: return from `init` early when `checking()`.

@@ -76,15 +76,10 @@ function setControl(value) {
 }
 function enqueue(action) {
   if (!control || paused || !size) return;
-  // The remote clipboard tool parses leading dashes as flags.
-  if (action.kind === "text" && action.text.startsWith("-")) {
-    const rest = action.text.replace(/^-+/, "");
-    for (let i = 0; i < action.text.length - rest.length; i++) enqueue({kind:"key", key:"minus"});
-    if (rest) enqueue({kind:"text", text:rest});
-    return;
-  }
   const last = queue.at(-1);
-  if (last?.kind === "text" && action.kind === "text" && last.text.length + action.text.length <= 16000) last.text += action.text;
+  // "type" is pressed key by key and "text" is pasted; each has its own limit.
+  const room = {text: 16000, type: 200}[action.kind];
+  if (room && last?.kind === action.kind && last.text.length + action.text.length <= room) last.text += action.text;
   else if (last?.kind === "wheel" && action.kind === "wheel") last.dy = Math.max(-30, Math.min(30, last.dy + action.dy));
   else queue.push(action);
   clearTimeout(inputTimer);
@@ -136,7 +131,7 @@ screen.addEventListener("keydown", (event) => {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "v") return; // paste event carries text
   event.preventDefault();
   if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
-    enqueue({kind:"text", text:event.key}); return;
+    enqueue({kind:"type", text:event.key}); return;
   }
   const key = names[event.key] || (/^(F\d{1,2}|[a-z0-9])$/i.test(event.key) ? event.key.toLowerCase() : null);
   if (key) enqueue({kind:"key", key: `${event.ctrlKey || event.metaKey ? "ctrl+" : ""}${event.altKey ? "alt+" : ""}${event.shiftKey ? "shift+" : ""}${key}`});

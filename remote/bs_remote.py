@@ -40,6 +40,13 @@ SESSIONS = os.path.join(BASE, "sessions")
 DEFAULT_SESSION = "main"
 SETTLE_SECONDS = 0.4
 KEY_GAP_SECONDS = 0.15
+# Between the presses of text typed by a person at a viewer, and how much of
+# it one action may hold.
+TYPE_GAP_SECONDS = 0.03
+TYPE_MOST = 200
+# The characters `agent-desktop press` does not take as they are: a plus joins
+# the keys of a combo, and a space is not a name.
+KEY_NAMES = {" ": "space", "+": "plus"}
 
 # Set by use_session() for the session a request names.
 SESSION = SDIR = RUN = ENVFILE = EVENTS = REFDIR = AGENTS = FF_PROFILE = None
@@ -1106,10 +1113,34 @@ def paste(env, text):
     if CLIPBOARD is None:
         before = ad(env, "clipboard-get")
         CLIPBOARD = (before.get("data") or {}).get("text") or "" if before.get("ok") else ""
-    for args in (["clipboard-set", text], ["press", "ctrl+v"]):
+    for args in paste_steps(text):
         envelope = ad(env, *args)
         if not envelope.get("ok"):
             raise Fail(ad_error(envelope))
+
+
+def paste_steps(text):
+    """The agent-desktop calls that paste `text` at the keyboard focus. The
+    double dash keeps text that starts with a dash from being read as a flag."""
+    return [["clipboard-set", "--", text], ["press", "ctrl+v"]]
+
+
+def typing_steps(text):
+    """The agent-desktop calls that type `text` at the keyboard focus the way
+    a keyboard does: printable ASCII is pressed key by key, with a pause after
+    each press. Anything else has no key here and is pasted."""
+    steps, other = [], ""
+    for char in text:
+        if " " <= char <= "~":
+            if other:
+                steps += paste_steps(other)
+                other = ""
+            steps += [["press", "--", KEY_NAMES.get(char, char)], TYPE_GAP_SECONDS]
+        else:
+            other += char
+    if other:
+        steps += paste_steps(other)
+    return steps
 
 
 def restore_clipboard(env):
@@ -1245,16 +1276,21 @@ def cmd_input(env, req):
             x, y, dy = int(action["x"]), int(action["y"]), int(action["dy"])
             steps = [["--headed", "mouse-wheel", "--x", str(x), "--y", str(y), f"--dy={dy}"]]
             summary = f"scroll dy={dy}"
-        elif kind == "text":
+        elif kind in ("text", "type"):
             text = action["text"]
-            steps = [["clipboard-set", text], ["press", "ctrl+v"]]
+            if kind == "type" and len(text) > TYPE_MOST:
+                raise Fail(f"type takes up to {TYPE_MOST} characters at a time; send longer text as text, which is pasted")
+            steps = paste_steps(text) if kind == "text" else typing_steps(text)
             shown = text if len(text) <= 40 else text[:37] + "..."
-            summary = "type " + json.dumps(shown, ensure_ascii=False)
+            summary = ("paste " if kind == "text" else "type ") + json.dumps(shown, ensure_ascii=False)
         elif kind == "key":
             steps, summary = [["press", action["key"]]], "key " + action["key"]
         else:
             raise Fail(f"unknown input: {kind}")
         for args in steps:
+            if not isinstance(args, list):
+                time.sleep(args)  # a pause between two presses
+                continue
             envelope = ad(env, *args)
             if not envelope.get("ok"):
                 log_event(f"you: {summary} failed", ok=False, who=PERSON)

@@ -31,6 +31,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_SESSION: &str = "main";
 const SETTLE: Duration = Duration::from_millis(400);
+/// Between the presses of text typed by a person at a viewer.
+const TYPE_GAP: Duration = Duration::from_millis(30);
+/// How much typed text one action of a viewer may hold.
+const TYPE_MOST: usize = 200;
 
 /// Roles that carry no information for an agent unless they have a name.
 const NOISE_ROLES: &[&str] = &[
@@ -955,8 +959,49 @@ fn cmd_click(ctx: &Ctx, req: &Value) -> Reply {
 
 /// Paste text at the keyboard focus.
 fn paste(ctx: &Ctx, text: &str) -> R<()> {
-    ok_or_fail(&ctx.ad(&["clipboard-set", text]))?;
-    ok_or_fail(&ctx.ad(&["press", "ctrl+v"]))
+    for args in paste_steps(text) {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        ok_or_fail(&ctx.ad(&args))?;
+    }
+    Ok(())
+}
+
+/// The agent-desktop calls that paste `text` at the keyboard focus. The
+/// double dash keeps text that starts with a dash from being read as a flag.
+fn paste_steps(text: &str) -> Vec<Vec<String>> {
+    vec![
+        vec!["clipboard-set".into(), "--".into(), text.into()],
+        vec!["press".into(), "ctrl+v".into()],
+    ]
+}
+
+/// The agent-desktop calls that type `text` at the keyboard focus the way a
+/// keyboard does: printable ASCII is pressed key by key. Anything else has no
+/// key here and is pasted.
+fn typing_steps(text: &str) -> Vec<Vec<String>> {
+    let mut steps = Vec::new();
+    let mut other = String::new();
+    for char in text.chars() {
+        if !(' '..='~').contains(&char) {
+            other.push(char);
+            continue;
+        }
+        if !other.is_empty() {
+            steps.extend(paste_steps(&std::mem::take(&mut other)));
+        }
+        // `press` does not take these two as they are: a plus joins the keys
+        // of a combo, and a space is not a name.
+        let key = match char {
+            ' ' => "space".to_string(),
+            '+' => "plus".to_string(),
+            other => other.to_string(),
+        };
+        steps.push(vec!["press".into(), "--".into(), key]);
+    }
+    if !other.is_empty() {
+        steps.extend(paste_steps(&other));
+    }
+    steps
 }
 
 fn cmd_type(ctx: &Ctx, req: &Value) -> Reply {
@@ -1105,11 +1150,16 @@ fn cmd_input(ctx: &Ctx, req: &Value) -> Reply {
             }
             "text" => {
                 let text = str_of(action, "text");
-                let steps = vec![
-                    vec!["clipboard-set".into(), text.into()],
-                    vec!["press".into(), "ctrl+v".into()],
-                ];
-                (steps, format!("type {}", quoted(&shortened(text))))
+                let summary = format!("paste {}", quoted(&shortened(text)));
+                (paste_steps(text), summary)
+            }
+            "type" => {
+                let text = str_of(action, "text");
+                if text.chars().count() > TYPE_MOST {
+                    fail!("type takes up to {TYPE_MOST} characters at a time; send longer text as text, which is pasted");
+                }
+                let summary = format!("type {}", quoted(&shortened(text)));
+                (typing_steps(text), summary)
             }
             "key" => {
                 let key = str_of(action, "key");
@@ -1123,6 +1173,9 @@ fn cmd_input(ctx: &Ctx, req: &Value) -> Reply {
             if envelope["ok"] != json!(true) {
                 ctx.log_event(&format!("you: {summary} failed"), false);
                 fail!("{summary}: {}", ad_error(&envelope));
+            }
+            if kind == "type" {
+                std::thread::sleep(TYPE_GAP);
             }
         }
         done.push(summary);
@@ -1696,4 +1749,29 @@ fn main() {
     let mut out = std::io::stdout();
     let _ = write!(out, "{response}");
     let _ = out.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::typing_steps;
+
+    #[test]
+    fn typed_text_is_pressed_key_by_key_and_the_rest_is_pasted() {
+        let steps: Vec<String> = typing_steps("-a +é世b")
+            .iter()
+            .map(|s| s.join(" "))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                "press -- -",
+                "press -- a",
+                "press -- space",
+                "press -- plus",
+                "clipboard-set -- é世",
+                "press ctrl+v",
+                "press -- b"
+            ]
+        );
+    }
 }

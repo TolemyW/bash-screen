@@ -363,6 +363,8 @@ const SIDE_MIN: usize = 26;
 const STACKED_EVENTS: usize = 2;
 /// Wheel lines scrolled on the remote screen per wheel report.
 const WHEEL_LINES: i64 = 2;
+/// How many typed characters one action carries to the remote screen.
+const TYPED_AT_ONCE: usize = 200;
 /// Longest edge of the picture while a person is controlling the screen.
 const CONTROL_MIN_PX: u32 = 960;
 
@@ -833,7 +835,16 @@ pub fn run(
                                 .push(json!({"kind": "wheel", "x": sx, "y": sy, "dy": lines})),
                         }
                     }
-                    Input::Text(text) => actions.push(json!({"kind": "text", "text": text})),
+                    // Typed text is pressed key by key on the remote screen, a
+                    // limited number of characters at a time; a paste is pasted.
+                    Input::Text(text) => {
+                        let chars: Vec<char> = text.chars().collect();
+                        for piece in chars.chunks(TYPED_AT_ONCE) {
+                            let piece: String = piece.iter().collect();
+                            actions.push(json!({"kind": "type", "text": piece}));
+                        }
+                    }
+                    Input::Paste(text) => actions.push(json!({"kind": "text", "text": text})),
                     Input::Key(key) => actions.push(json!({"kind": "key", "key": key})),
                 }
             }

@@ -72,12 +72,15 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(self.requests[0], {"cmd": "look", "scale": 1.0, "quality": 90, "events": 12})
 
     def test_input_order_unicode_and_rejected_actions(self):
-        actions = [{"kind": "click", "x": 20, "y": 30}, {"kind": "text", "text": "Hello 世界"}, {"kind": "key", "key": "ctrl+l"}]
+        actions = [{"kind": "click", "x": 20, "y": 30}, {"kind": "text", "text": "Hello 世界"}, {"kind": "key", "key": "ctrl+l"},
+                   {"kind": "type", "text": "-a b"}]
         status, body, _ = self.request("/api/input", {"actions": actions})
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["done"], 3)
-        self.assertEqual([a["kind"] for a in self.requests[0]["actions"]], ["click", "text", "key"])
-        for bad in [{"kind": "launch", "argv": ["sh"]}, {"kind": "click", "x": -1, "y": 0}, {"kind": "wheel", "x": 0, "y": 0, "dy": 999}, {"kind": "key", "key": "--help"}]:
+        self.assertEqual(json.loads(body)["done"], 4)
+        self.assertEqual([a["kind"] for a in self.requests[0]["actions"]], ["click", "text", "key", "type"])
+        self.assertEqual(self.requests[0]["actions"][3], {"kind": "type", "text": "-a b"})
+        for bad in [{"kind": "launch", "argv": ["sh"]}, {"kind": "click", "x": -1, "y": 0}, {"kind": "wheel", "x": 0, "y": 0, "dy": 999}, {"kind": "key", "key": "--help"},
+                    {"kind": "type", "text": "x" * 201}, {"kind": "type", "text": ""}]:
             self.assertEqual(self.request("/api/input", {"actions": [bad]})[0], 400)
         self.assertEqual(len(self.requests), 1)
 

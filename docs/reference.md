@@ -159,6 +159,10 @@ types over it, for a field that is already filled in. `key` with several
 combos presses them a moment apart, since apps can drop presses that come too
 close together.
 
+A field that refuses pasted text takes key presses, one for each character:
+`bash-screen key a l l o w space p a s t i n g`. Firefox's developer console
+asks for that phrase before it accepts a paste.
+
 ## Waiting and batches
 
 `bash-screen wait` returns an observation once its conditions hold:
@@ -310,13 +314,15 @@ The argument is a JSON list. Each action has a `kind`:
 |---|---|---|
 | `click` | `x`, `y`, optional `button` (`left` by default) | A click at that screen position |
 | `wheel` | `x`, `y`, `dy` | Turns the wheel at that position; negative is down |
+| `type` | `text`, up to 200 characters | Types the text at the keyboard focus key by key, as a keyboard does. Characters outside printable ASCII have no key and are pasted |
 | `text` | `text` | Pastes the text at the keyboard focus, replacing the remote clipboard |
 | `key` | `key` | A key or combination, as for `bash-screen key` |
 
 - The actions run in order in one round trip. The first one that fails ends
   the call; the ones before it stay done.
 - The reply is the number of actions done, as `done` with `--json`.
-- Each action appears in the action log marked `you:`.
+- Each action appears in the action log marked `you:`, typed text as `type`
+  and pasted text as `paste`.
 - It does not open the preview pane.
 
 A viewer takes its pictures with `bash-screen look --viewer`, which differs
@@ -380,7 +386,8 @@ Besides the keys in the preview pane, the resolution can be changed:
 While you are in control of the screen:
 
 - The picture is sent at 960 pixels or more.
-- Text is entered by pasting, which replaces the remote clipboard.
+- Typed text is pressed key by key on the remote screen. Text pasted into the
+  terminal is pasted there, which replaces the remote clipboard.
 - Dragging with the mouse is not supported, and keys that herdr or the
   terminal keep for themselves never reach the pane.
 - Your actions appear in the action log marked `you:`. Nothing stops you and
@@ -401,7 +408,8 @@ browser tab. Keep it private for the lifetime of the viewer.
 Input is off until **Take control** is selected. Click the picture to focus
 keyboard input; `Ctrl+]` releases control. On macOS, Command combinations sent
 to the picture map to Control on the remote Linux desktop. Browser-reserved
-shortcuts may remain local. **Send text** supports paste and input methods.
+shortcuts may remain local. Keystrokes are pressed as keys on the remote
+screen; pasted text, text from an input method and **Send text** are pasted.
 Clicks, wheel events and keystrokes are sent in order; dragging is not supported.
 Pausing releases control. Failed input is not retried, because part of it may
 have already reached the remote app.
