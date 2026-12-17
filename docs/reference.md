@@ -6,6 +6,8 @@ Material to look up. For a first run, see the [README](../README.md).
 
 - The agent calls the `bash-screen` CLI. Each call is one SSH round trip to a
   helper on the remote host; one SSH connection is reused across calls.
+- The helper is `bs_remote.py`, run by the host's Python. A second one, written
+  in Rust, can be [chosen instead](#the-rust-helper).
 - The remote host runs an isolated GUI session: an Xvnc virtual display, the
   openbox window manager, and a private session bus. Nothing listens on a
   network port.
@@ -33,13 +35,18 @@ The host must already have these packages:
 
 - `dbus`, `at-spi2-core`, `x11-xkb-utils`
 - Python 3 with Pillow
+- `curl` or `wget`, to download agent-desktop
 - on Ubuntu 22.04 also `xkb-data`, which any host with a desktop has
 - optionally `python3-gi` and `gir1.2-atspi-2.0`, for [reading text](#reading-text)
   and [Firefox pages and tabs](#firefox)
 
 `init` checks for them and prints the `apt-get install` command an
 administrator should run if any are missing. Everything else (Xvnc, openbox,
-agent-desktop) is unpacked into the remote directory without root.
+agent-desktop and the helper) is put into the remote directory without root.
+
+The first three packages cannot be put there instead: the accessibility bus launcher
+starts `/usr/bin/dbus-daemon`, and the X server runs `/usr/bin/xkbcomp`, at
+paths that cannot be changed.
 
 `bash-screen init` runs three steps that are also available on their own:
 `config`, `setup` and `start`. Finished steps are skipped when it runs again.
@@ -437,6 +444,29 @@ remote_dir = "~/tools/bash-screen"
 | `BASH_SCREEN_NO_PREVIEW` | Do not open the preview pane |
 | `BASH_SCREEN_BUILD_FROM_SOURCE` | Build from source at install time instead of downloading a binary |
 | `BASH_SCREEN_DEBUG` | Make the preview log the timing of each redraw to `~/.local/state/bash-screen/preview-timing.log` |
+| `BASH_SCREEN_HELPER` | `rust` runs [the Rust helper](#the-rust-helper) on the host instead of `bs_remote.py` |
+| `BASH_SCREEN_HELPER_FILE` | Copy this file to the host as the Rust helper instead of the released one; for a helper built from a checkout |
+
+## The Rust helper
+
+With `BASH_SCREEN_HELPER=rust`, requests are answered by `bs-helper`, a program
+of its own built for Linux on x86_64 and arm64. The host then needs no Python,
+Pillow or `python3-gi`. Set the variable for `init` too, so that it checks for
+the right packages.
+
+The CLI downloads the program for the host's processor from the release of its
+own version, checks it against the release's checksums, and copies it over SSH,
+so the host itself needs no access to GitHub. Where the release has none, build
+it from a checkout and name it in `BASH_SCREEN_HELPER_FILE`.
+
+It does less than `bs_remote.py`:
+
+- It does not tell agents that share a session about each other, and does not
+  keep their actions apart.
+- It has no `tabs` and `tab`, ignores `text --tab`, and reads Firefox through
+  agent-desktop like any app.
+- It ignores `type --replace`: the text is added to what the field holds.
+- Screenshots of one session taken at the same time can fail.
 
 ## Known limits
 

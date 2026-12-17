@@ -79,13 +79,15 @@ A change to a command is not finished until these agree with it:
 
 A release is made only when asked, from a clean tree with CI green on `main`.
 
-1. Set the same version in `Cargo.toml`, `herdr-plugin.toml` and `VERSION` in
-   `remote/bs_remote.py`; build once so `Cargo.lock` follows.
+1. Set the same version in `Cargo.toml` (twice: the package and the workspace),
+   `herdr-plugin.toml` and `VERSION` in `remote/bs_remote.py`; build once so
+   `Cargo.lock` follows.
 2. Commit as `Version X.Y.Z`, with a body that says what the version brings.
    Push and wait for CI.
 3. `git tag vX.Y.Z && git push origin vX.Y.Z`. The Release workflow refuses a
-   tag that differs from the version files, builds the four binaries and
-   publishes them with `SHA256SUMS`. Check that the release has five files.
+   tag that differs from the version files, builds the four binaries and the
+   Rust helper for Linux on two processors, and publishes them with
+   `SHA256SUMS`. Check that the release has seven files.
 4. Update this machine: build, `rm bin/bash-screen` then copy the new binary
    (copying over the old one breaks it on macOS), `bash-screen skill --install`,
    and `bash-screen init <host>` under the rule above. Agent sessions read the
