@@ -187,6 +187,7 @@ shows that session.
 - The most recent actions, the agent's and yours, are listed in the room the
   picture leaves: under it, or beside it in a wide pane.
 - `1:2` / `1:1` switches between half-size and full-size pictures.
+  While you only watch, `+` and `-` do the same from the keyboard.
 - While taken over, `VNC` opens an SSH tunnel for a VNC client and keeps it
   until `Hand back`.
 - Another host or session: add `"props":{"host":"other-host","session":"research"}`

@@ -10,7 +10,7 @@ A pane that shows the screen of a remote Linux machine, the one a coding agent i
   - `bash-screen` in `foreground`.
   - The host and session as the CLI reports them (`my-host · main`), in `muted`; before the first picture, what the block's props name, or `default host · main`. Followed by `· 2 agents` while agents other than the person have used the session in the last ten minutes.
   - What the last action did (`click 640,400`, `type 5 chars`, `key ctrl+l`), in `dim`, taking the free space and truncated.
-  - The remote screen's size (`1280×800`) in `dim`; `connecting …` before the first picture; `not connected` in `blocked` when the CLI fails before the first picture or twice in a row.
+  - The size of the picture in `dim`: `1280×800` at full size, `640×400 of 1280×800` at half size; `connecting …` before the first picture; `not connected` in `blocked` when the CLI fails before the first picture or twice in a row.
   - Two text buttons, `muted`, `raised` background on hover: `1:2` / `1:1` and `Take over`.
 - **Header while taken over**: the same 26 px row, so the picture does not move. `selected` background, text in `foreground`; `Taken over` in semibold in place of `bash-screen`, the host and session followed by `· VNC on localhost:<port>, no password` while a tunnel is open, the last action, the size, `1:2` / `1:1`, then `VNC` (or `Open viewer` while a tunnel is open) and `Hand back` in place of `Take over`.
 - **Picture**, under the header: the remote screen, as large as fits with its proportions kept, centred horizontally and aligned to the top. Before the first picture: `Waiting for the first picture …` in `dim`; on failure, the CLI's error text in `blocked`.
@@ -31,7 +31,7 @@ A pane that shows the screen of a remote Linux machine, the one a coding agent i
 - With the keyboard on the pane, typed characters are typed remotely; Enter, Backspace, Escape, Tab, Delete, the arrows, Home, End, Page Up and Page Down, and combinations with Ctrl and Alt are sent as keys. Combinations with Cmd are left to the app.
 - The wheel over the picture turns the remote wheel, one notch per 40 px of travel.
 - Actions go out in order, each batch in one call. Whatever is done while a call is on its way goes out together in the next. After a batch the mod looks again at once and three more times 0.3 s apart, so the answer shows without waiting for the timer.
-- `1:2` / `1:1` switches between half-size and full-size screenshots; the choice is remembered per pane.
+- `1:2` / `1:1` switches between half-size and full-size screenshots; the choice is remembered per pane. While the pane is only watching and has the keyboard, `+` (or `=`) chooses full size and `-` half size, and the header says which; once taken over, those keys go to the remote screen.
 - While taken over, `VNC` opens an SSH tunnel to the session's VNC socket and keeps it open until `Hand back`. A notification says so, the address goes to the clipboard, and `Hand back` closes the tunnel and says so in another notification. `Open viewer` opens `vnc://localhost:<port>` with the system's viewer. Closing the pane closes the tunnel; a reload of the mod keeps it.
 - With the prop `follow`, the pane shows whichever session the terminal behind that key used last, and changes with it. The CLI sets this prop on the pane it opens beside a terminal.
 - Each screenshot tells the CLI that the pane is open, so that a command in a terminal does not open a second pane for the same session.
