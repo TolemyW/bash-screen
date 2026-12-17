@@ -155,6 +155,9 @@ the plain `wait` works.
 - For a visual check, `look --region x,y,width,height` saves a cropped PNG.
 - `type` without `--ref` pastes at the keyboard focus. Pasting replaces the
   clipboard of the remote screen.
+- A field that refuses pasted text takes key presses, one for each character:
+  `bash-screen key a l l o w space p a s t i n g`. Firefox's developer console
+  asks for exactly that phrase before it accepts a paste.
 - `launch --wait <seconds>` gives a slow app longer before the first
   observation (default 4).
 

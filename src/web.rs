@@ -49,7 +49,13 @@ pub fn run(target: Target, port: u16, interval: f64, open: bool, json_output: bo
                 }
                 std::io::stdout().flush()?;
             } else if let Some(request) = message.get("request") {
-                let response = match remote.call(request.clone()) {
+                // Pictures are shared with the other viewers of the screen.
+                let answer = if request["cmd"] == "look" {
+                    remote.view(request.clone())
+                } else {
+                    remote.call(request.clone())
+                };
+                let response = match answer {
                     Ok(reply) => json!({"reply": reply}),
                     Err(error) => json!({"error": format!("{error:#}")}),
                 };

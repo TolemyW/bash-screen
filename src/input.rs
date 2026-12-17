@@ -6,8 +6,10 @@ use std::time::Duration;
 
 #[derive(Debug, PartialEq)]
 pub enum Input {
-    /// Printable text, including pasted text.
+    /// Printable text as it was typed.
     Text(String),
+    /// Text the terminal pasted in one piece.
+    Paste(String),
     /// A key or key combination, named the way the remote side expects.
     Key(String),
     /// A mouse button going down. The position is 1-based, in cells or in
@@ -92,10 +94,10 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 pub fn parse(bytes: &[u8]) -> Vec<Input> {
     let mut out: Vec<Input> = Vec::new();
     let push_text = |out: &mut Vec<Input>, text: &[u8]| {
-        let text = String::from_utf8_lossy(text).replace('\r', "\n");
+        let text = String::from_utf8_lossy(text);
         match out.last_mut() {
             Some(Input::Text(previous)) => previous.push_str(&text),
-            _ => out.push(Input::Text(text)),
+            _ => out.push(Input::Text(text.into_owned())),
         }
     };
     let mut i = 0;
@@ -161,7 +163,10 @@ pub fn parse(bytes: &[u8]) -> Vec<Input> {
                         .windows(PASTE_END.len())
                         .position(|window| window == PASTE_END)
                         .unwrap_or(rest.len());
-                    push_text(&mut out, &rest[..length]);
+                    let text = String::from_utf8_lossy(&rest[..length]).replace('\r', "\n");
+                    if !text.is_empty() {
+                        out.push(Input::Paste(text));
+                    }
                     i += (length + PASTE_END.len()).min(rest.len());
                 } else if last == b'~' {
                     if let Some(name) = tilde_key(number(0)) {
@@ -366,11 +371,16 @@ mod tests {
     }
 
     #[test]
-    fn a_paste_is_text_even_when_it_contains_control_bytes() {
+    fn a_paste_is_kept_apart_from_typed_text_even_when_it_contains_control_bytes() {
         assert_eq!(
-            parse(b"\x1b[200~a\x1b[Ab\rc\x1b[201~x"),
-            vec![Input::Text("a\x1b[Ab\ncx".into())]
+            parse(b"w\x1b[200~a\x1b[Ab\rc\x1b[201~x"),
+            vec![
+                Input::Text("w".into()),
+                Input::Paste("a\x1b[Ab\nc".into()),
+                Input::Text("x".into())
+            ]
         );
+        assert_eq!(parse(b"\x1b[200~\x1b[201~"), vec![]);
     }
 
     #[test]

@@ -21,6 +21,10 @@ const SWAP_MS = 500; // measured: the app shows a saved picture 0.2 to 0.45 s la
 // How long the mark of a press stays after its outcome is known.
 const MARK_MS = 900;
 const WHEEL_STEP = 40; // pixels of wheel travel for one notch on the remote side
+const TYPED_AT_ONCE = 200; // characters the CLI takes in one typed action
+// While only watching, these keys choose the size of the picture: full or half.
+const VIEW_ONLY = "view only: press Take over to use the screen";
+const SCALE_KEYS = { "+": "1", "=": "1", "-": "0.5", "_": "0.5" };
 // The recent actions, the agent's and the person's, are listed in whatever room
 // the picture leaves: under it, or beside it when the pane is wider than the picture.
 const LOG_LINE = 18;
@@ -83,7 +87,8 @@ export default class Screen extends View {
     this.note = ""; // what the last action did
     this.queue = []; // actions waiting to be sent, in order
     this.sending = false;
-    this.wheel = 0;
+    this.pastes = false; // true once the CLI turned out to be one that cannot type key by key
+    this.wheel = 0; // wheel travel not yet sent, in pixels
     this.burst = 0; // extra looks still owed after an action
     this.starting = false;
     this.tunnel = parse(localStorage.getItem("tunnel") ?? ""); // { pid, port } while a VNC tunnel is open
@@ -150,10 +155,14 @@ export default class Screen extends View {
     return exec("env", [`BASH_SCREEN_FOLLOW=${key}`, "bash-screen", ...words], options);
   }
 
-  // The right end of the header: the remote size, or why there is none.
+  // The right end of the header: the size of the picture, with the remote screen's when the
+  // picture is smaller, or why there is none.
   status() {
     if (this.failures >= FAILURES_DOWN || (this.error && !this.screen)) return "not connected";
-    return this.screen ? `${this.screen[0]}×${this.screen[1]}` : "connecting …";
+    if (!this.screen) return "connecting …";
+    const [w, h] = this.screen;
+    const k = Number(this.scale);
+    return k === 1 ? `${w}×${h}` : `${Math.round(w * k)}×${Math.round(h * k)} of ${w}×${h}`;
   }
 
   // A key that changes when the line about a failed look appears, is replaced or goes; "" without one.
@@ -269,18 +278,27 @@ export default class Screen extends View {
   // call is on its way goes out together in the next.
   send(action, cx) {
     const last = this.queue[this.queue.length - 1];
-    if (last && last.kind === "text" && action.kind === "text") last.text += action.text;
+    if (last && last.kind === "type" && action.kind === "type"
+      && last.text.length + action.text.length <= TYPED_AT_ONCE) last.text += action.text;
     else if (last && last.kind === "wheel" && action.kind === "wheel") last.dy += action.dy;
     else this.queue.push(action);
     if (this.sending) return;
     this.sending = true;
     cx.spawn(async (cx) => {
       while (this.queue.length) {
-        const batch = this.queue.splice(0).flatMap(dashesAsKeys);
+        let batch = this.queue.splice(0);
+        if (this.pastes) batch = batch.flatMap(asPaste);
         const what = batch.map(describe).join(", ");
         let ok = false;
         try {
-          const r = await this.cli(["--json", "input", JSON.stringify(batch)], { timeout: 30000 });
+          let r = await this.cli(["--json", "input", JSON.stringify(batch)], { timeout: 30000 });
+          if (r.code !== 0 && !this.pastes && `${r.stdout}${r.stderr}`.includes("unknown input: type")) {
+            // An older bash-screen cannot press typed text key by key: paste it from now on.
+            // The actions before the first typed one are done already.
+            this.pastes = true;
+            const rest = batch.slice(batch.findIndex((a) => a.kind === "type")).flatMap(asPaste);
+            r = await this.cli(["--json", "input", JSON.stringify(rest)], { timeout: 30000 });
+          }
           ok = r.code === 0;
         } catch (_e) {
           ok = false;
@@ -300,7 +318,7 @@ export default class Screen extends View {
   press(point, shown, cx) {
     this.handle.focus();
     if (!this.control) {
-      this.note = "view only: press Take over to use the screen";
+      this.note = VIEW_ONLY;
       cx.notify();
       return;
     }
@@ -316,14 +334,21 @@ export default class Screen extends View {
 
   key(event, cx) {
     const m = event.modifiers;
-    if (m.platform || !this.control) return; // the app's own shortcuts, or only watching
+    if (m.platform) return; // the app's own shortcuts
+    if (!this.control) {
+      // Only watching: + and - choose the size of the picture, as in the terminal preview.
+      const wanted = SCALE_KEYS[event.key_char] ?? SCALE_KEYS[event.key];
+      if (wanted && !m.control && !m.alt) this.setScale(wanted, cx);
+      return;
+    }
     if (m.control && event.key === "]") { // as in the terminal preview
       this.handBack(cx);
       return;
     }
     const name = NAMED[event.key];
     if (!name && !m.control && !m.alt && event.key_char) {
-      this.send({ kind: "text", text: event.key_char }, cx);
+      // Pressed key by key on the remote screen, as a keyboard would: some fields refuse pasted text.
+      this.send({ kind: "type", text: event.key_char }, cx);
       return;
     }
     const base = name ?? (event.key === "space" ? "space" : event.key.length === 1 ? event.key : null);
@@ -332,25 +357,44 @@ export default class Screen extends View {
     this.send({ kind: "key", key: combo }, cx);
   }
 
-  turn(event, shown, cx) {
+  // The wheel over the picture. (Not `turn`: that name is the field that says whose turn it is.)
+  scrolled(event, shown, cx) {
     const at = event.local_position;
-    if (!this.control || !this.screen || !at) return;
-    this.wheel += event.delta.y;
+    if (!this.screen || !at) return;
+    if (!this.control) {
+      if (this.note !== VIEW_ONLY) {
+        this.note = VIEW_ONLY;
+        cx.notify();
+      }
+      return;
+    }
+    // A device that reports lines gives no pixels on some systems.
+    this.wheel += Number(event.delta?.y) || (Number(event.delta_lines?.y) || 0) * WHEEL_STEP;
     const notches = Math.trunc(this.wheel / WHEEL_STEP);
     if (!notches) return;
     this.wheel -= notches * WHEEL_STEP;
-    const x = Math.round((at.x / shown.width) * this.screen[0]);
-    const y = Math.round((at.y / shown.height) * this.screen[1]);
+    const x = Math.min(this.screen[0] - 1, Math.max(0, Math.round((at.x / shown.width) * this.screen[0])));
+    const y = Math.min(this.screen[1] - 1, Math.max(0, Math.round((at.y / shown.height) * this.screen[1])));
     this.send({ kind: "wheel", x, y, dy: notches }, cx);
   }
 
   toggleScale(cx) {
-    this.scale = this.scale === "1" ? "0.5" : "1";
-    localStorage.setItem("scale", this.scale);
+    this.setScale(this.scale === "1" ? "0.5" : "1", cx);
+  }
+
+  setScale(scale, cx) {
+    const named = scale === "1" ? "full resolution" : "half resolution";
+    if (scale === this.scale) {
+      this.note = `already at ${named}`;
+      cx.notify();
+      return;
+    }
+    this.scale = scale;
+    localStorage.setItem("scale", scale);
     // The picture changes even if the screen has not: forget the last one.
     cx.spawn(async (cx) => {
       await exec("rm", ["-f", `${appHome()}/${WORK}/${this.id}-last.png`]);
-      this.note = this.scale === "1" ? "full resolution" : "half resolution";
+      this.note = named;
       cx.notify();
       this.refresh(cx);
     });
@@ -560,7 +604,7 @@ export default class Screen extends View {
       // saved to the one behind, where its reload cannot be seen.
       body = div().id("shot").relative().w(shown.width).h(shown.height).flex_none().bg(t.background)
         .on_mouse_down("left", (event, cx) => this.press(event.local_position, shown, cx))
-        .on_scroll_wheel((event, cx) => this.turn(event, shown, cx))
+        .on_scroll_wheel((event, cx) => this.scrolled(event, shown, cx))
         .child(layer(back))
         .child(layer(this.front))
         .when(Boolean(this.mark), (el) => el.child(this.ring(this.mark, t)));
@@ -584,10 +628,11 @@ export default class Screen extends View {
   }
 }
 
-// Text is pasted remotely by a tool that reads a leading dash as a flag, so
-// leading dashes go as key presses and the rest as text.
-function dashesAsKeys(action) {
-  if (action.kind !== "text" || !action.text.startsWith("-")) return [action];
+// For a bash-screen that only pastes: typed text as pasted text. That version
+// pastes with a tool that reads a leading dash as a flag, so leading dashes go
+// as key presses.
+function asPaste(action) {
+  if (action.kind !== "type") return [action];
   const rest = action.text.replace(/^-+/, "");
   const keys = Array(action.text.length - rest.length).fill({ kind: "key", key: "minus" });
   return rest ? [...keys, { kind: "text", text: rest }] : keys;
@@ -595,7 +640,7 @@ function dashesAsKeys(action) {
 
 function describe(action) {
   if (action.kind === "click") return `click ${action.x},${action.y}`;
-  if (action.kind === "text") return `type ${action.text.length} chars`;
+  if (action.kind === "type" || action.kind === "text") return `type ${action.text.length} chars`;
   if (action.kind === "key") return `key ${action.key}`;
   return `scroll ${action.dy}`;
 }

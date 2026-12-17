@@ -38,10 +38,12 @@ def validate_actions(actions):
                 if type(dy) is not int or not -30 <= dy <= 30:
                     raise ValueError("Invalid scroll distance")
                 item["dy"] = dy
-        elif kind == "text":
+        elif kind in ("text", "type"):
+            # "text" is pasted; "type" is pressed key by key, which takes longer.
+            most = 16000 if kind == "text" else 200
             value = action.get("text")
-            if not isinstance(value, str) or not 1 <= len(value) <= 16000 or "\x00" in value:
-                raise ValueError("Text must contain 1 to 16000 characters")
+            if not isinstance(value, str) or not 1 <= len(value) <= most or "\x00" in value:
+                raise ValueError(f"Text must contain 1 to {most} characters")
             item["text"] = value
         elif kind == "key":
             value = action.get("key")

@@ -57,6 +57,29 @@ if ls "$dir"/run/shot-* >/dev/null 2>&1; then
   exit 1
 fi
 
+echo "== viewers that ask at the same time each get their picture"
+for viewer in 1 2 3 4 5 6; do
+  "$bs" --json look --viewer --scale 0.25 -o "$work/viewer-$viewer.png" >"$work/viewer-$viewer.json" &
+done
+wait
+for viewer in 1 2 3 4 5 6; do
+  grep -q '"ok":true' "$work/viewer-$viewer.json"
+  test -s "$work/viewer-$viewer.png"
+done
+
+echo "== a person's typing is pressed key by key, and a paste may start with a dash"
+"$bs" input '[{"kind":"type","text":"-a b+"},{"kind":"text","text":"-pasted"}]' | tee "$work/input.txt"
+grep -q '^done: 2' "$work/input.txt"
+"$bs" --json look --viewer --scale 0.25 -o "$work/typed.png" >"$work/typed.json"
+grep -q 'you: type \\"-a b+\\"' "$work/typed.json"
+grep -q 'you: paste \\"-pasted\\"' "$work/typed.json"
+long="$(printf 'x%.0s' $(seq 201))"
+if "$bs" input "[{\"kind\":\"type\",\"text\":\"$long\"}]" 2>"$work/long.err"; then
+  echo "more typed text than one action takes must be refused" >&2
+  exit 1
+fi
+grep -q 'up to 200 characters' "$work/long.err"
+
 echo "== waiting, alone and as steps of a batch"
 "$bs" wait --timeout 10
 "$bs" --json do wait then wait --stable --timeout 10 | tee "$work/do.json"
