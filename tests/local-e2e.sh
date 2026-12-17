@@ -57,6 +57,16 @@ if ls "$dir"/run/shot-* >/dev/null 2>&1; then
   exit 1
 fi
 
+echo "== viewers that ask at the same time each get their picture"
+for viewer in 1 2 3 4 5 6; do
+  "$bs" --json look --viewer --scale 0.25 -o "$work/viewer-$viewer.png" >"$work/viewer-$viewer.json" &
+done
+wait
+for viewer in 1 2 3 4 5 6; do
+  grep -q '"ok":true' "$work/viewer-$viewer.json"
+  test -s "$work/viewer-$viewer.png"
+done
+
 echo "== a person's typing is pressed key by key, and a paste may start with a dash"
 "$bs" input '[{"kind":"type","text":"-a b+"},{"kind":"text","text":"-pasted"}]' | tee "$work/input.txt"
 grep -q '^done: 2' "$work/input.txt"

@@ -619,7 +619,7 @@ pub fn run(
         shown.host_line = heading.clone();
         let started = std::time::Instant::now();
         let mut transcode_ms = 0;
-        let reply = remote.call(request);
+        let reply = remote.view(request);
         let call_ms = started.elapsed().as_millis();
         match reply {
             Ok(reply) if reply["running"] == json!(false) => {

@@ -2,11 +2,13 @@
 //! is reached over SSH, or directly when it is this machine.
 
 use crate::config::{self, Target, LOCAL_HOST};
+use crate::sharing;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The remote side is shipped inside this binary and copied over on first use.
 const REMOTE_FILES: &[(&str, &str)] = &[
@@ -64,7 +66,15 @@ impl Remote {
         Ok(cmd)
     }
 
-    fn run(&self, remote_command: &str, stdin: &[u8]) -> Result<(bool, Vec<u8>, String)> {
+    /// Run a command on the host, feed it `stdin` and collect what it prints.
+    /// With a `limit`, a command that takes longer is ended and counts as
+    /// failed, so that it does not keep its place on the SSH connection.
+    fn run(
+        &self,
+        remote_command: &str,
+        stdin: &[u8],
+        limit: Option<Duration>,
+    ) -> Result<(bool, Vec<u8>, String)> {
         let mut child = self
             .shell(remote_command)?
             .stdin(Stdio::piped())
@@ -73,11 +83,47 @@ impl Remote {
             .spawn()
             .context("cannot run the command on the host")?;
         child.stdin.take().unwrap().write_all(stdin)?;
-        let out = child.wait_with_output()?;
+        let Some(limit) = limit else {
+            let out = child.wait_with_output()?;
+            return Ok((
+                out.status.success(),
+                out.stdout,
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ));
+        };
+        // Both pipes are read while waiting, or a long answer would fill one
+        // and the command would never end.
+        fn collect(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = pipe.read_to_end(&mut bytes);
+                bytes
+            })
+        }
+        let stdout = collect(child.stdout.take().unwrap());
+        let stderr = collect(child.stderr.take().unwrap());
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "{} did not answer within {} s",
+                    self.target.host,
+                    limit.as_secs_f64().round()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         Ok((
-            out.status.success(),
-            out.stdout,
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            status.success(),
+            stdout.join().unwrap_or_default(),
+            String::from_utf8_lossy(&stderr.join().unwrap_or_default())
+                .trim()
+                .to_string(),
         ))
     }
 
@@ -106,22 +152,27 @@ impl Remote {
     /// Copy the helper scripts, and the native helper when it is in use, to
     /// the remote directory.
     pub fn deploy(&self) -> Result<()> {
+        self.deploy_within(None)
+    }
+
+    /// The same, with each file given at most `limit` to arrive.
+    fn deploy_within(&self, limit: Option<Duration>) -> Result<()> {
         let dir = &self.target.remote_dir;
         for (name, content) in REMOTE_FILES {
             let command = format!("mkdir -p {dir} && cat > {dir}/{name} && chmod 700 {dir}/{name}");
-            let (ok, _, stderr) = self.run(&command, content.as_bytes())?;
+            let (ok, _, stderr) = self.run(&command, content.as_bytes(), limit)?;
             if !ok {
                 bail!("cannot copy {name} to {}:{dir}: {stderr}", self.target.host);
             }
         }
         if helper() == Helper::Native {
-            let program = std::fs::read(native_helper(&self.processor()?)?)?;
+            let program = std::fs::read(native_helper(&self.processor(limit)?)?)?;
             // Replaced in one step, so that a request running meanwhile still
             // finds a whole program.
             let command = format!(
                 "cat > {dir}/bs-helper.new && chmod 700 {dir}/bs-helper.new && mv {dir}/bs-helper.new {dir}/bs-helper"
             );
-            let (ok, _, stderr) = self.run(&command, &program)?;
+            let (ok, _, stderr) = self.run(&command, &program, limit)?;
             if !ok {
                 bail!(
                     "cannot copy bs-helper to {}:{dir}: {stderr}",
@@ -134,8 +185,8 @@ impl Remote {
     }
 
     /// The host's processor, as release files name it: `x86_64` or `arm64`.
-    fn processor(&self) -> Result<String> {
-        let (ok, out, stderr) = self.run("uname -sm", b"")?;
+    fn processor(&self, limit: Option<Duration>) -> Result<String> {
+        let (ok, out, stderr) = self.run("uname -sm", b"", limit)?;
         let found = String::from_utf8_lossy(&out).trim().to_string();
         if !ok {
             bail!(
@@ -169,10 +220,42 @@ impl Remote {
         Ok(status.success())
     }
 
+    /// What names this target's screen in the files viewers share.
+    fn screen_key(&self) -> String {
+        let target = &self.target;
+        sharing::key(&[&target.host, &target.remote_dir, &target.session])
+    }
+
     /// Send one request to the helper and return its response object.
-    pub fn call(&self, mut request: Value) -> Result<Value> {
+    pub fn call(&self, request: Value) -> Result<Value> {
+        let reply = self.call_within(request, None);
+        // Whatever it was, it may have changed the screen: viewers ask anew.
+        if let Ok(dir) = config::state_dir() {
+            sharing::changed(&dir, &self.screen_key());
+        }
+        reply
+    }
+
+    /// A picture for a viewer: a `look` or `frame` request. Viewers of one
+    /// screen share the answer when they ask at the same time, and a host
+    /// that is slow to answer is not asked by all of them at once.
+    pub fn view(&self, request: Value) -> Result<Value> {
+        let dir = config::state_dir()?;
+        let kind = request["cmd"].as_str().unwrap_or("look").to_string();
+        sharing::shared(
+            &dir,
+            &sharing::key(&[&self.target.host]),
+            &self.screen_key(),
+            &kind,
+            &request,
+            sharing::PATIENCE,
+            |limit| self.call_within(request.clone(), Some(limit)),
+        )
+    }
+
+    fn call_within(&self, mut request: Value, limit: Option<Duration>) -> Result<Value> {
         if !self.deployed_marker()?.exists() {
-            self.deploy()?;
+            self.deploy_within(limit)?;
         }
         request["geometry"] = Value::String(self.target.geometry.clone());
         request["session"] = Value::String(self.target.session.clone());
@@ -183,7 +266,7 @@ impl Remote {
             Helper::Native => format!("{dir}/bs-helper"),
         };
         let payload = serde_json::to_vec(&request)?;
-        let (_, stdout, stderr) = self.run(&command, &payload)?;
+        let (_, stdout, stderr) = self.run(&command, &payload, limit)?;
         let response: Value = serde_json::from_slice(&stdout).map_err(|_| {
             anyhow!(
                 "no valid response from {}: {}",

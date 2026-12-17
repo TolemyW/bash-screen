@@ -7,6 +7,7 @@ mod herdr;
 mod input;
 mod preview;
 mod remote;
+mod sharing;
 mod web;
 
 use anyhow::{bail, Context, Result};
@@ -396,7 +397,12 @@ fn take_look(
     if let Some(region) = region {
         request["region"] = json!(region);
     }
-    let mut reply = remote.call(request)?;
+    // A viewer's picture is shared with the other viewers of the screen.
+    let mut reply = if events {
+        remote.view(request)?
+    } else {
+        remote.call(request)?
+    };
     let webp = base64::engine::general_purpose::STANDARD
         .decode(reply["image_webp"].as_str().unwrap_or(""))
         .context("bad image data")?;
